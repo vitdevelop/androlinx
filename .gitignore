@@ -1,0 +1,30 @@
+# Rust
+/linux/target/
+
+# Android / Gradle
+/android/.gradle/
+/android/.kotlin/
+/android/build/
+/android/app/build/
+/android/local.properties
+/android/captures/
+*.apk
+*.aab
+
+# Signing keys never belong in the repository
+*.jks
+*.keystore
+keystore.properties
+
+# Editors and tools
+.idea/
+*.iml
+.vscode/
+.claude/
+*.swp
+*~
+.DS_Store
+
+# Logs and scratch
+*.log
+/tmp/

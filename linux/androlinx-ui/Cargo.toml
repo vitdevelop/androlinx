@@ -1,0 +1,13 @@
+[package]
+name = "androlinx-ui"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+glib = "0.18"
+gtk = "0.18"
+gtk-layer-shell = { version = "0.8", features = ["v0_6"] }
+ksni = { version = "0.3.9", default-features = false, features = ["async-io", "blocking"] }
+libc = "0.2.192"
+serde_json = "1.0.157"

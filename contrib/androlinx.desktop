@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=AndroLinx
+Comment=Phone calls and clipboard from your Android phone
+Exec=androlinx-ui tray
+Icon=phone
+Terminal=false
+Categories=Network;Telephony;
+Keywords=phone;call;clipboard;android;

@@ -1,0 +1,46 @@
+AndroLinx
+Copyright (c) 2026 the AndroLinx authors
+
+This program is free software: you can redistribute it and/or modify it
+under the terms of the GNU General Public License as published by the Free
+Software Foundation, either version 3 of the License, or (at your option)
+any later version.
+
+This program is distributed in the hope that it will be useful, but WITHOUT
+ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License in the
+file LICENSE for more details.
+
+The third-party components below keep their own licences.
+
+The helper process environment in
+android/app/src/main/kotlin/dev/androlinx/helper/Environment.kt (running
+framework classes from an app_process started as the shell user) is adapted
+from scrcpy, https://github.com/Genymobile/scrcpy
+  Copyright (C) 2018 Genymobile
+  Copyright (C) 2018-2026 Romain Vimont
+licensed under the Apache License, Version 2.0
+(https://www.apache.org/licenses/LICENSE-2.0).
+
+The Android app bundles, as unmodified libraries:
+
+libadb-android, https://github.com/MuntashirAkon/libadb-android
+  Copyright (C) 2021 Muntashir Al-Islam
+  dual licensed "GPL-3.0-or-later or Apache-2.0"; used here under the Apache
+  License, Version 2.0.
+
+spake2-java (a dependency of libadb-android),
+https://github.com/MuntashirAkon/spake2-java
+  Copyright (C) 2021 Muntashir Al-Islam
+  GNU Lesser General Public License, Version 3.0
+  (http://www.gnu.org/licenses/lgpl-3.0.html). It is linked as a separate,
+  replaceable library; anyone distributing the app has to meet the LGPL's
+  terms for it.
+
+Conscrypt, https://github.com/google/conscrypt
+  Copyright (C) The Android Open Source Project and others
+  Apache License, Version 2.0.
+
+Bouncy Castle, https://www.bouncycastle.org
+  Copyright (C) The Legion of the Bouncy Castle Inc.
+  MIT License.

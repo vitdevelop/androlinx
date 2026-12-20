@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
+    <!-- two linked devices -->
+    <path android:fillColor="#FFFFFFFF"
+        android:pathData="M4,6h10v2H4v8h4v2H4c-1.1,0 -2,-0.9 -2,-2V8C2,6.9 2.9,6 4,6zM16,10h4c1.1,0 2,0.9 2,2v6c0,1.1 -0.9,2 -2,2h-4c-1.1,0 -2,-0.9 -2,-2v-6C14,10.900 14.9,10 16,10zM16,12v6h4v-6H16zM9,13h4v2H9z" />
+</vector>
