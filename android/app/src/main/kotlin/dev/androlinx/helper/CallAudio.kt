@@ -36,7 +36,9 @@ class CallAudio(private val ctx: FakeContext, private val onDownlink: (ByteArray
     private var record: AudioRecord? = null
     private var track: AudioTrack? = null
     @Volatile private var running = false
-    private var redirected = false
+    @Volatile private var redirected = false
+    private var redirectMode = MODE_CALL_REDIRECT
+    private var modeListener: AudioManager.OnModeChangedListener? = null
     private var savedVolume = -1
 
     /**
@@ -101,6 +103,9 @@ class CallAudio(private val ctx: FakeContext, private val onDownlink: (ByteArray
             try {
                 am.mode = MODE_CALL_REDIRECT
                 redirected = true
+                redirectMode = am.mode
+                log("call redirect mode on (audio mode reads $redirectMode)")
+                watchMode()
             } catch (t: Throwable) {
                 log("could not enter call redirect mode: ${cause(t)}")
             }
@@ -151,6 +156,88 @@ class CallAudio(private val ctx: FakeContext, private val onDownlink: (ByteArray
         }
         log("call audio started: $mode")
         return mode
+    }
+
+    /**
+     * Takes the call away from the phone's earpiece and microphone again.
+     * The telephone service sets its own audio mode whenever the calls change
+     * (a second call is placed or answered, calls are swapped), which puts the
+     * call back on the phone while it is still being carried elsewhere.
+     */
+    @Synchronized
+    fun redirect(why: String, hard: Boolean = false) {
+        if (!running || !redirected) return
+        try {
+            if (hard) {
+                // Released and requested: the phone's earpiece comes on in between.
+                am.mode = AudioManager.MODE_NORMAL
+            }
+            // Requested again without releasing it first: that makes ours the
+            // latest request, which is the one the audio system follows, and
+            // the phone's earpiece does not come on in between.
+            am.mode = MODE_CALL_REDIRECT
+            log("call redirect mode set again ($why${if (hard) ", released first" else ""})")
+        } catch (t: Throwable) {
+            log("could not set call redirect mode again: ${cause(t)}")
+        }
+    }
+
+    @Volatile private var redirectDue = 0L
+
+    /**
+     * [redirect], once the calls have stopped changing: a call goes through
+     * several states within a moment, and the telephone service settles its
+     * own audio shortly after the last of them.
+     */
+    fun redirectSoon() {
+        val first = redirectDue == 0L
+        redirectDue = System.currentTimeMillis() + 300
+        if (!first) return
+        thread(name = "audio-redirect", isDaemon = true) {
+            while (true) {
+                val wait = redirectDue - System.currentTimeMillis()
+                if (wait <= 0) break
+                Thread.sleep(wait)
+            }
+            redirectDue = 0
+            redirect("calls changed")
+        }
+    }
+
+    /**
+     * Notices by itself when the audio mode is taken back during the call,
+     * for every further call that is placed, answered or swapped, and takes
+     * it again at once: the phone is audible for a tenth of a second at most.
+     */
+    private fun watchMode() {
+        // Told at once when the mode changes, where the system allows it …
+        if (modeListener == null) {
+            runCatching {
+                val l = AudioManager.OnModeChangedListener { now ->
+                    if (running && redirected && now != redirectMode && now != AudioManager.MODE_NORMAL) redirect("audio mode became $now")
+                }
+                am.addOnModeChangedListener(java.util.concurrent.Executors.newSingleThreadExecutor(), l)
+                modeListener = l
+            }.onFailure { log("no audio mode listener: ${cause(it)}") }
+        }
+        // … and looking ten times a second in any case.
+        thread(name = "audio-mode", isDaemon = true) {
+            var misses = 0
+            while (running && redirected) {
+                Thread.sleep(100)
+                if (!running || !redirected) break
+                val now = runCatching { am.mode }.getOrDefault(redirectMode)
+                // NORMAL means the call is over; stop() follows.
+                if (now != redirectMode && now != AudioManager.MODE_NORMAL) {
+                    misses++
+                    // Asking again normally takes effect at once; if it has not
+                    // after a few tries, release and request.
+                    redirect("audio mode is $now", hard = misses % 5 == 0)
+                } else {
+                    misses = 0
+                }
+            }
+        }
     }
 
     fun uplink(pcm: ByteArray) {

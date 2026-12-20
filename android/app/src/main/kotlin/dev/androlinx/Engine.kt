@@ -110,7 +110,10 @@ class Engine(val ctx: Context) {
             val t = JSONObject(prefs.getString("trusted", "{}")!!)
             for (k in t.keys()) trusted[k] = t.getJSONObject(k)
         }
-        addresses.addAll(prefs.getStringSet("addresses", emptySet())!!)
+        // Only addresses of devices that are still paired: an address left over
+        // from a forgotten device, or from before one moved, would be tried forever.
+        val known = trusted.values.map { it.optString("addr") }.toSet()
+        addresses.addAll(prefs.getStringSet("addresses", emptySet())!!.filter { it in known })
     }
 
     @Synchronized
@@ -199,14 +202,18 @@ class Engine(val ctx: Context) {
     private fun ensureDial(addr: String) {
         if (!dialing.add(addr)) return
         thread(name = "dial-$addr", isDaemon = true) {
+            var fails = 0
             while (true) {
                 val go = synchronized(this) {
                     if (addr !in addresses && addr !in autoAddrs) {
                         dialing.remove(addr)
                         return@thread
                     }
-                    addrPeer[addr]?.let { conns.containsKey(it) } != true
+                    // The device at this address, also when it is only known from an earlier run.
+                    val peer = addrPeer[addr] ?: trusted.entries.firstOrNull { it.value.optString("addr") == addr }?.key
+                    peer?.let { conns.containsKey(it) } != true
                 }
+                var failed = false
                 if (go) {
                     try {
                         val i = addr.lastIndexOf(':')
@@ -217,10 +224,13 @@ class Engine(val ctx: Context) {
                         runConn(s, true, addr)
                     } catch (e: Exception) {
                         Log.d(TAG, "dial $addr: $e")
+                        failed = true
                     }
                 }
-                // Waits between attempts; [refresh] cuts the wait short.
-                synchronized(retry) { retry.wait(4000) }
+                // Waits between attempts, longer while the address does not answer
+                // (4 s, 8 s, … up to a minute); [refresh] cuts the wait short.
+                fails = if (failed) minOf(fails + 1, 4) else 0
+                synchronized(retry) { retry.wait(minOf(4000L shl fails, 60_000L)) }
             }
         }
     }
@@ -313,10 +323,35 @@ class Engine(val ctx: Context) {
         conn.ready = true
         val entry = trusted.getOrPut(conn.peer) { JSONObject() }
         entry.put("name", conn.name).put("kind", conn.kind)
-        if (conn.dialed) entry.put("addr", conn.addr)
+        if (conn.dialed) entry.put("addr", conn.addr) else learnAddress(conn, entry)
         save()
         Log.i(TAG, "paired and ready: ${conn.name} (${conn.peer.take(8)})")
         return true
+    }
+
+    /**
+     * A known device connected to us from another address than the one we
+     * remember (phones get a new one when they rejoin Wi-Fi): remember where
+     * it is now and stop trying the old address. Must be called with the
+     * monitor held.
+     */
+    private fun learnAddress(conn: PeerConn, entry: JSONObject) {
+        val host = conn.addr.substringBeforeLast(':')
+        if (host.isEmpty() || ':' in host) return // IPv4 only
+        val old = entry.optString("addr")
+        if (old.isNotEmpty() && !old.endsWith(":${Proto.PORT}")) return
+        val now = "$host:${Proto.PORT}"
+        if (old == now) return
+        if (old.isNotEmpty()) {
+            autoAddrs.remove(old)
+            addresses.remove(old)
+            addrPeer.remove(old)
+        }
+        entry.put("addr", now)
+        addresses.add(now)
+        addrPeer[now] = conn.peer
+        ensureDial(now)
+        Log.i(TAG, "${conn.name} is now at another address")
     }
 
     private fun onMessage(conn: PeerConn, m: JSONObject) {
@@ -372,6 +407,7 @@ class Engine(val ctx: Context) {
 
     private fun onReady(conn: PeerConn) {
         provider.sendCallsTo(conn)
+        clip.onPeerReady(conn)
     }
 
     private fun onAudio(conn: PeerConn, pcm: ByteArray) {

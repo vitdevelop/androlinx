@@ -176,9 +176,35 @@ class CallProvider(private val e: Engine) {
     /** Hold, merge and the like are available (see [CallControl]). */
     val control: Boolean get() = enabled && CallControl.allowed(e.ctx)
 
+    /** Which calls exist and which of them is being talked on, to notice a change. */
+    private var callsShape = ""
+
     fun onControlChanged() {
         broadcastCalls()
+        keepAudioAway()
         e.changed()
+    }
+
+    /**
+     * While another device carries the call: when a call is added, answered,
+     * swapped or ended, the phone takes the audio back for itself, so the
+     * helper is told to take it away again.
+     */
+    private fun keepAudioAway() {
+        val list = runCatching { CallControl.instance?.list(::lookup) }.getOrNull()
+        val shape = if (list == null) "" else (0 until list.length()).joinToString(",") {
+            val c = list.optJSONObject(it)
+            c?.optString("id") + ":" + c?.optString("state")
+        }
+        val changed = synchronized(this) {
+            val was = callsShape
+            callsShape = shape
+            was != shape && audioOn && audioPeer != null && shape.isNotEmpty()
+        }
+        if (changed) {
+            Log.i(TAG, "calls changed while another device carries the audio")
+            e.helper.command("audio_redirect")
+        }
     }
 
     @Synchronized

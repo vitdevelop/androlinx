@@ -50,9 +50,36 @@ struct Tray {
     clips: Vec<(u64, String)>,
     /// The daemon, when this process started it.
     daemon: Arc<Mutex<Option<Child>>>,
+    /// Process id of the phone panel opened from here, while it is open.
+    panel: Arc<Mutex<Option<u32>>>,
 }
 
 impl Tray {
+    /// Opens the phone panel, unless the one opened from here is still open.
+    fn open_panel(&self) {
+        if self.panel.lock().unwrap().is_some() {
+            return;
+        }
+        let Some(mut child) = spawn("androlinx-ui", &["phone"]) else { return };
+        *self.panel.lock().unwrap() = Some(child.id());
+        let panel = self.panel.clone();
+        thread::spawn(move || {
+            let _ = child.wait();
+            *panel.lock().unwrap() = None;
+        });
+    }
+
+    /// Closes the phone panel opened from here; says whether there was one.
+    fn close_panel(&self) -> bool {
+        match *self.panel.lock().unwrap() {
+            Some(pid) => {
+                unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+                true
+            }
+            None => false,
+        }
+    }
+
     fn apply(&mut self, st: &Value) {
         let empty = Vec::new();
         self.connected = true;
@@ -132,9 +159,17 @@ impl ksni::Tray for Tray {
         ksni::ToolTip { title: "AndroLinx".into(), description, ..Default::default() }
     }
 
-    /// Left click.
+    /// Left click: opens the phone panel, or closes it when it is open.
     fn activate(&mut self, _x: i32, _y: i32) {
-        run_detached("androlinx-ui", &["phone"]);
+        if !self.close_panel() {
+            self.open_panel();
+        }
+    }
+
+    /// The panel sits right under the tray, where the menu opens, and a
+    /// compositor may draw it over the menu: it makes way.
+    fn menu_about_to_show(&mut self) {
+        self.close_panel();
     }
 
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
@@ -142,7 +177,7 @@ impl ksni::Tray for Tray {
         let mut items: Vec<ksni::MenuItem<Self>> = vec![StandardItem {
             label: "Keypad, contacts, recent calls".into(),
             icon_name: "call-start".into(),
-            activate: Box::new(|_| run_detached("androlinx-ui", &["phone"])),
+            activate: Box::new(|t: &mut Self| t.open_panel()),
             ..Default::default()
         }
         .into()];

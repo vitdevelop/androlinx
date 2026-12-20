@@ -79,7 +79,7 @@ class SettingsActivity : Activity() {
         }
         content.addView(calls)
 
-        if (p.hasSim) {
+        run {
             content.addView(section("Helper"))
             val adb = e.adb
             val h = card(
@@ -88,7 +88,9 @@ class SettingsActivity : Activity() {
                 },
                 text(
                     when {
+                        !e.helper.connected && !p.hasSim -> "It notices what you copy, so that it is sent without opening this app. Android only allows that to the adb shell, so it must be started after each reboot."
                         !e.helper.connected -> "It carries call audio to your devices and notices what you copy. Android only allows that to the adb shell, so it must be started after each reboot."
+                        !p.hasSim -> "Copied text is sent automatically."
                         e.helper.audioCap == "full" -> "Calls can be taken on your other devices, and copied text is sent automatically."
                         e.helper.audioCap == "listen" -> "Calls can be heard on your other devices, but you speak into this phone."
                         else -> "Copied text is sent automatically. This phone does not expose call audio."
@@ -98,11 +100,17 @@ class SettingsActivity : Activity() {
             )
             h.addView(
                 text(
-                    if (adb.paired) "This phone can start it by itself, also after a reboot while on a Wi-Fi network where Wireless debugging was allowed."
-                    else "Not set up to start without a computer. Use \"Set up on this phone\" on the home screen.",
+                    if (adb.paired) "This device can start it by itself, also after a reboot while on a Wi-Fi network where Wireless debugging was allowed."
+                    else "Not set up to start without a computer: after a reboot it has to be started from one.",
                     13f, dim = true,
                 ).topMargin(6)
             )
+            if (!adb.paired && !adb.working) {
+                h.addView(button("Set up starting from this device", Btn.TONAL) {
+                    startActivity(android.content.Intent(this, MainActivity::class.java).putExtra(MainActivity.EXTRA_SETUP, true).addFlags(android.content.Intent.FLAG_ACTIVITY_CLEAR_TOP))
+                    finish()
+                }.topMargin(10))
+            }
             adb.status?.let { h.addView(text(it, 13f).topMargin(6)) }
             if (adb.paired && !e.helper.connected && !adb.working) h.addView(button("Start now", Btn.PRIMARY) { adb.start() }.topMargin(10))
             content.addView(h)

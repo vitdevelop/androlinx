@@ -820,10 +820,13 @@ impl Hub {
         if let Some(old) = self.audio.take() {
             if old.peer != peer {
                 self.send_peer(&old.peer, Msg::Audio { on: false });
-            } else {
+            } else if old.io.is_some() {
+                // Already carrying this call here.
                 self.audio = Some(old);
                 return;
             }
+            // Otherwise the audio was here and has moved to another device
+            // (or could not start): ask for it again.
         }
         self.muted = false;
         self.dtmf.clear();

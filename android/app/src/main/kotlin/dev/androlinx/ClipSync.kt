@@ -15,6 +15,8 @@ import android.util.Log
 class ClipSync(private val e: Engine) {
     private val cm = e.ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
     @Volatile private var lastHash: String? = null
+    /** The last text copied on this device, and when. */
+    @Volatile private var lastLocal: Entry? = null
 
     /** A copied text: [from] is the device it came from, empty for this one. */
     class Entry(val text: String, val from: String, val time: Long)
@@ -73,8 +75,23 @@ class ClipSync(private val e: Engine) {
         if (h == lastHash) return
         lastHash = h
         Log.d(TAG, "local clipboard: ${text.length} chars")
+        lastLocal = Entry(text, "", System.currentTimeMillis())
         remember(text, "")
         e.broadcast(msg("clip", "mime" to "text/plain", "text" to text), "clipboard")
+    }
+
+    /**
+     * A device has just connected. Text copied here while it was away would
+     * otherwise never reach it, so the latest one is sent now: only when it
+     * is recent, and still the newest text this device knows.
+     */
+    fun onPeerReady(conn: PeerConn) {
+        val l = lastLocal ?: return
+        if ("clipboard" !in conn.caps) return
+        if (System.currentTimeMillis() - l.time > CATCH_UP_MS) return
+        if (Proto.hex(Proto.sha256(l.text.toByteArray())) != lastHash) return
+        Log.d(TAG, "clipboard: sending what was copied while ${conn.peer.take(8)} was away")
+        conn.send(msg("clip", "mime" to "text/plain", "text" to l.text))
     }
 
     /** Text copied on another device. */
@@ -91,6 +108,8 @@ class ClipSync(private val e: Engine) {
     }
 
     companion object {
+        /** How old a copied text may be to still be sent to a device that connects. */
+        const val CATCH_UP_MS = 10 * 60_000L
         /** How many copied texts are remembered. */
         const val HISTORY = 50
     }

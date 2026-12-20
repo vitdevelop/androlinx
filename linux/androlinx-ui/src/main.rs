@@ -177,6 +177,13 @@ fn volume_row(current: f64) -> gtk::Box {
 
 type Redraw = Rc<dyn Fn()>;
 
+/// Whether something waits for an answer: a call that rings or a device
+/// that asks to be paired.
+fn urgent(st: &Value) -> bool {
+    let any = |key: &str, f: &dyn Fn(&Value) -> bool| st[key].as_array().is_some_and(|a| a.iter().any(f));
+    any("calls", &|c| c["state"] == "ringing") || any("pairing", &|p| p["accepted"] != true)
+}
+
 /// What the window shows besides pairing requests.
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
@@ -415,7 +422,9 @@ fn main() {
     let window = gtk::Window::new(gtk::WindowType::Toplevel);
     window.init_layer_shell();
     window.set_namespace("androlinx");
-    window.set_layer(Layer::Overlay);
+    // Above ordinary windows, but under the menus of a bar or tray; raised
+    // over everything only while something needs an answer (see `urgent`).
+    window.set_layer(Layer::Top);
     window.set_anchor(Edge::Top, true);
     window.set_anchor(Edge::Right, true);
     window.set_layer_shell_margin(Edge::Top, 16);
@@ -511,6 +520,7 @@ fn main() {
                 }
             }),
         };
+        let layer = std::cell::Cell::new(Layer::Top);
         let draw: Redraw = {
             let (list, window, last, ignored, redraw) = (list.clone(), window.clone(), last.clone(), ignored.clone(), redraw.clone());
             Rc::new(move || {
@@ -521,6 +531,14 @@ fn main() {
                     glib::idle_add_local_once(move || later());
                 });
                 let cards = rebuild(&list, &last.borrow(), mode, &ignored, &deferred, &timers, &open);
+                // A ringing call or a pairing request must be seen, also over a
+                // full-screen window. Anything else (a call in progress, a
+                // message, the panel) stays a layer lower, so that it does not
+                // cover the tray's menu.
+                let want = if urgent(&last.borrow()) { Layer::Overlay } else { Layer::Top };
+                if layer.replace(want) != want {
+                    window.set_layer(want);
+                }
                 if cards == 0 && !panel_mode {
                     gtk::main_quit();
                 }

@@ -262,6 +262,8 @@ object Main {
                         event(JSONObject().put("ev", "audio").put("on", false).put("error", t.message ?: t.toString()))
                     }
                     "audio_stop" -> audio.stop()
+                    // The calls on the phone changed while one is carried elsewhere.
+                    "audio_redirect" -> audio.redirectSoon()
                     // The user exited the app: stop starting it, until it
                     // runs again by itself.
                     "park" -> {

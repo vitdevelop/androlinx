@@ -416,11 +416,28 @@ talks to the phone's own Wireless debugging:
 
 1. Connect the phone to Wi-Fi and turn on Wireless debugging in Developer
    options.
-2. In AndroLinx tap "Set up on this phone", then "Open Developer options".
-3. In Wireless debugging tap "Pair device with pairing code". AndroLinx shows
-   a notification; type the six digit code there (Android closes the pairing
-   dialog when Settings leaves the screen, so the code cannot be typed in the
-   app).
+2. In AndroLinx tap "Set up on this device" on the home screen. When the
+   helper is already running (started from a computer), that card is not
+   there: use Settings › Helper › "Set up starting from this device".
+3. Tap "Open Developer options". AndroLinx puts up a "Set up the helper"
+   notification. Allow notifications if asked, then tap the button again.
+4. Open Wireless debugging and tap "Pair device with pairing code". A dialog
+   shows a six digit code and an address with a port.
+5. Leave that dialog open, pull down the notifications, tap "Enter code" on
+   the AndroLinx notification and type the six digit code. (Android closes
+   the pairing dialog when Settings leaves the screen, so the code cannot be
+   typed in the app.)
+
+If it does not work:
+
+- **The notification keeps saying "Set up the helper".** The app did not
+  notice the pairing dialog by itself. Type the port and the code as the
+  dialog shows them, for example `37123 123456`. Use the port from the
+  pairing dialog, not the one on the Wireless debugging page: they differ.
+- **"Pairing failed".** The dialog was closed or shows a new code. Open it
+  again and type the code it shows now.
+- **No notification.** Notifications for AndroLinx are off, or the "Helper
+  setup" category is.
 
 That is done once. From then on the app starts the helper by itself: when
 the app starts after a reboot, when Wi-Fi comes back, and when the helper

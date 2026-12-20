@@ -272,14 +272,24 @@ class CallClient(private val e: Engine) {
         return PendingIntent.getActivity(e.ctx, action.hashCode(), i, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
     }
 
+    /** Whether the notification shown now is a ringing one. */
+    private var ringingShown = false
+
+    @Synchronized
     private fun notifyCalls() {
         val call = current()
         if (call == null) {
+            ringingShown = false
             nm.cancel(NOTIFICATION_ID)
             return
         }
         val person = Person.Builder().setName(call.who).setImportant(true).build()
         val ringing = call.state == "ringing"
+        // The call was answered (here or on another device) or the ringing one
+        // is gone: the ringtone repeats until its notification is removed, and
+        // replacing it with the ongoing one does not stop it.
+        if (ringingShown && !ringing) nm.cancel(NOTIFICATION_ID)
+        ringingShown = ringing
         val b = Notification.Builder(e.ctx, if (ringing) CH_RING else CH_ONGOING)
             .setSmallIcon(R.drawable.ic_stat)
             .setContentText("via ${call.peerName}")

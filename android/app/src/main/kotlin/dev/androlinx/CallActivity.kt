@@ -53,7 +53,13 @@ class CallActivity : Activity() {
         if (intent?.action == ACT_ANSWER) e.client.current()?.takeIf { it.state == "ringing" }?.let { answer(it.peer) }
     }
 
+    /** This screen came up for a ringing call … */
+    private var rang = false
+    /** … and it was answered from this device. */
+    private var answeredHere = false
+
     private fun answer(peer: String) {
+        answeredHere = true
         if (e.hasPermission(Manifest.permission.RECORD_AUDIO)) {
             e.client.answer(peer)
         } else {
@@ -137,6 +143,15 @@ class CallActivity : Activity() {
             return
         }
         dialing = null
+        if (call.state == "ringing") {
+            rang = true
+        } else if (rang && !answeredHere && pendingAnswer == null && e.client.audioPeer != call.peer) {
+            // It rang here and was answered on another device (or on the phone):
+            // this screen only came up to ring, so it goes away. The call stays
+            // in the notifications, from where it can still be taken over.
+            finish()
+            return
+        }
         // Who and how long on one side, what can be done on the other: under
         // each other on an upright screen, side by side on a wide one.
         val info = column().apply { gravity = Gravity.CENTER_HORIZONTAL }

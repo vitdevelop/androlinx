@@ -34,6 +34,7 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         App.resume(this)
+        if (intent?.getBooleanExtra(EXTRA_SETUP, false) == true) showSetup = true
 
         val root = column(16)
         root.addView(toolbar("AndroLinx", null, iconButton(R.drawable.ic_settings, "Settings") {
@@ -215,15 +216,41 @@ class MainActivity : Activity() {
             )
         }
 
-        if (e.provider.enabled && !e.helper.connected) helperCard()
+        // Also while the helper runs, when the user asked to set up starting it from the phone.
+        // On every device: a tablet without a SIM needs the helper too, to send what is copied.
+        if (!e.helper.connected || showSetup || e.adb.pairing) helperCard()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (intent.getBooleanExtra(EXTRA_SETUP, false)) {
+            showSetup = true
+            refresh()
+        }
     }
 
     private fun helperCard() {
         val adb = e.adb
-        val c = card(
+        val c = if (e.helper.connected) card(
+            text("Start the helper from this device", 16f, bold = true),
+            text("The helper is running. After this setup the device starts it by itself after a reboot, without a computer.", 14f, dim = true),
+        ) else card(
             text("Helper is not running", 16f, bold = true),
-            text("Until it runs, calls can be answered and placed from your other devices but you talk on this phone, and copied text is only sent when you open this app.", 14f, dim = true),
+            text(
+                if (e.provider.enabled) "Until it runs, calls can be answered and placed from your other devices but you talk on this phone, and copied text is only sent when you open this app."
+                else "Until it runs, text copied here is only sent when you open this app. Calls and messages work without it.",
+                14f, dim = true,
+            ),
         )
+        if (e.helper.connected && adb.paired) {
+            c.addView(text("Done: this device can start the helper by itself.", 14f).apply { setTextColor(tint(R.color.accent)) }.topMargin(8))
+            c.addView(button("Close", Btn.TEXT) {
+                showSetup = false
+                refresh()
+            })
+            content.addView(c)
+            return
+        }
         adb.status?.let { c.addView(text(it, 14f).apply { setTextColor(tint(if (adb.working) R.color.accent else R.color.warn)) }.topMargin(8)) }
         when {
             adb.paired -> if (!adb.working) c.addView(button("Start helper", Btn.PRIMARY) { adb.start() }.topMargin(10))
@@ -231,7 +258,8 @@ class MainActivity : Activity() {
                 c.addView(text("One-time setup, no computer needed:", 14f, bold = true).topMargin(10))
                 c.addView(text("1. Connect to Wi-Fi. In Developer options, turn on Wireless debugging.", 14f))
                 c.addView(text("2. Open Wireless debugging and tap \"Pair device with pairing code\".", 14f))
-                c.addView(text("3. AndroLinx shows a notification: type the 6-digit code there. Keep Settings open while you do.", 14f))
+                c.addView(text("3. Pull down the notifications, tap \"Enter code\" on the AndroLinx notification and type the 6-digit code. Keep the pairing dialog open while you do.", 14f))
+                c.addView(text("If the notification keeps saying \"Set up the helper\", type the port and the code that the dialog shows, like 37123 123456.", 13f, dim = true).topMargin(4))
                 c.addView(button("Open Developer options", Btn.PRIMARY) {
                     if (!e.hasPermission(Manifest.permission.POST_NOTIFICATIONS)) {
                         requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 3)
@@ -243,13 +271,17 @@ class MainActivity : Activity() {
                     }
                 }.topMargin(10))
                 if (adb.pairing) c.addView(button("Cancel", Btn.TEXT) { adb.cancelPairing() })
+                else if (e.helper.connected) c.addView(button("Not now", Btn.TEXT) {
+                    showSetup = false
+                    refresh()
+                })
             }
             else -> {
-                c.addView(button("Set up on this phone", Btn.PRIMARY) {
+                c.addView(button("Set up on this device", Btn.PRIMARY) {
                     showSetup = true
                     refresh()
                 }.topMargin(10))
-                c.addView(text("Or from a computer with the phone on adb: androlinx helper", 13f, dim = true).topMargin(6))
+                c.addView(text("Or from a computer with this device on adb: androlinx helper", 13f, dim = true).topMargin(6))
             }
         }
         content.addView(c)
@@ -349,5 +381,10 @@ class MainActivity : Activity() {
             list.addView(text("Start AndroLinx on your computer or another device on the same Wi-Fi. It appears here by itself; then tap Pair.", 14f, dim = true))
         }
         content.addView(card(list))
+    }
+
+    companion object {
+        /** Open with the steps for starting the helper from the phone. */
+        const val EXTRA_SETUP = "setup"
     }
 }
