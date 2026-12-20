@@ -76,11 +76,55 @@ does not provide data-control or layer-shell.
 | Developer options with Wireless debugging or USB debugging | Starting the helper (no root) |
 | JDK 17 and the Android SDK (platform 35) | Building |
 
-There are no prebuilt packages yet: both sides are built from source.
+The build tools are only needed to build it yourself; the packages below
+need none of them.
 
 ## Install
 
-### Linux
+### From the packages (nothing to build)
+
+Each release on GitHub carries ready-made files:
+
+| File | What it is |
+|---|---|
+| `androlinx-<version>-linux-x86_64.tar.gz` | The Linux programs with `install.sh` and `uninstall.sh` |
+| `AndroLinx-<version>.apk` | The app, for the phone and for a tablet |
+| `androlinx-<version>-android.tar.gz` | The same app with `install-android.sh`, to install it from a computer |
+| `SHA256SUMS` | Checksums of the files |
+
+**Linux**
+
+```sh
+tar xzf androlinx-*-linux-x86_64.tar.gz
+cd androlinx-*-linux-x86_64
+./install.sh              # into ~/.local; add --autostart to start the tray with the session
+androlinx-ui tray
+```
+
+`install.sh` copies two programs, the desktop entry and the helper start
+script, and tells you if a library is missing. GTK 3, gtk-layer-shell and
+PipeWire come from the distribution's package manager; they are not in the
+package. `./uninstall.sh` removes it again (`--purge` also forgets the
+pairings). `PREFIX=/usr/local sudo ./install.sh` installs for all users.
+
+**Android**
+
+Either open `AndroLinx-<version>.apk` on the device (Android asks once to
+allow installing from that source) and then use "Set up on this device" in
+the app to start the helper; or, from a computer with `adb`:
+
+```sh
+tar xzf androlinx-*-android.tar.gz
+cd androlinx-*-android
+./install-android.sh      # installs the app and starts its helper
+```
+
+Open TCP port 47110 (and UDP 5353 for discovery) in the firewall if there is
+one.
+
+### From source
+
+Linux:
 
 ```sh
 cd linux
@@ -89,18 +133,19 @@ install -Dm755 target/release/androlinx target/release/androlinx-ui -t ~/.local/
 install -Dm644 ../contrib/androlinx.desktop -t ~/.local/share/applications
 ```
 
-Open TCP port 47110 (and UDP 5353 for discovery) in the firewall if there is
-one.
-
-### Android
+Android:
 
 ```sh
 cd android
-./gradlew assembleRelease        # signed with the debug key
+./gradlew assembleRelease        # signed with the debug key unless a release key is set
 adb install app/build/outputs/apk/release/app-release.apk
 ```
 
 Install the same APK on the phone and on any tablet.
+
+`scripts/package.sh` does both and writes the packages described above to
+`dist/`. Pushing a tag such as `v0.2.0` makes GitHub build them and attach
+them to a release (`.github/workflows/release.yml`).
 
 ## First use
 

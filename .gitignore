@@ -11,6 +11,10 @@
 *.apk
 *.aab
 
+# Packages made by scripts/package.sh
+/dist/
+*.tar.gz
+
 # Signing keys never belong in the repository
 *.jks
 *.keystore

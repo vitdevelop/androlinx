@@ -16,11 +16,25 @@ android {
         // The adb client's TLS library ships native code; phones and the x86 emulator are enough.
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
     }
+    // The release key comes from the environment, so that it never is in the
+    // repository: ANDROLINX_KEYSTORE (path), ANDROLINX_KEYSTORE_PASSWORD,
+    // ANDROLINX_KEY_ALIAS, ANDROLINX_KEY_PASSWORD. Without them the release
+    // build is signed with the debug key of the machine that builds it.
+    val releaseKeystore = System.getenv("ANDROLINX_KEYSTORE")?.takeIf { it.isNotEmpty() && file(it).exists() }
+    signingConfigs {
+        if (releaseKeystore != null) {
+            create("release") {
+                storeFile = file(releaseKeystore)
+                storePassword = System.getenv("ANDROLINX_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("ANDROLINX_KEY_ALIAS")
+                keyPassword = System.getenv("ANDROLINX_KEY_PASSWORD") ?: System.getenv("ANDROLINX_KEYSTORE_PASSWORD")
+            }
+        }
+    }
     buildTypes {
         release {
             isMinifyEnabled = false
-            // Sideloaded builds are signed with the debug key until a release key is configured.
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.getByName(if (releaseKeystore != null) "release" else "debug")
         }
     }
     compileOptions {
