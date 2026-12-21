@@ -118,10 +118,46 @@ class CallClient(private val e: Engine) {
         e.changed()
     }
 
+    /** Counts losses of the phone's connection while talking here; a newer one cancels an older wait. */
+    private var lostTurn = 0
+
     fun onPeerGone(peer: String) {
+        if (audioPeer == peer && audioOn) {
+            // Talking here and the phone is gone for a moment (it moved between
+            // Wi-Fi access points): the call, the microphone and the speaker
+            // stay, and the audio flows again when the phone is back.
+            val turn = synchronized(this) { ++lostTurn }
+            Log.i(TAG, "phone ${peer.take(8)} lost its connection during the call; waiting for it")
+            e.main.postDelayed({
+                if (synchronized(this) { lostTurn } == turn && e.conn(peer) == null) {
+                    Log.i(TAG, "phone ${peer.take(8)} did not come back")
+                    synchronized(this) { calls.remove(peer) }
+                    if (audioPeer == peer) stopAudio(null)
+                    notifyCalls()
+                    e.changed()
+                }
+            }, CallProvider.AUDIO_GRACE_MS)
+            return
+        }
         synchronized(this) { calls.remove(peer) }
         if (audioPeer == peer) stopAudio(null)
         notifyCalls()
+    }
+
+    /** Disconnecting from the phone on purpose: give its call audio back first. */
+    fun releaseFor(peer: String) {
+        if (audioPeer != peer) return
+        synchronized(this) { lostTurn++ }
+        e.send(peer, msg("audio", "on" to false))
+        stopAudio(null)
+    }
+
+    /** The phone is connected (again): if the call was being talked on here, ask for its audio again. */
+    fun onPeerReady(conn: PeerConn) {
+        if (audioPeer != conn.peer) return
+        synchronized(this) { lostTurn++ }
+        Log.i(TAG, "phone ${conn.peer.take(8)} is back; asking for the call audio again")
+        conn.send(msg("audio", "on" to true, "resume" to true))
     }
 
     // ---- actions ---------------------------------------------------------
@@ -214,7 +250,12 @@ class CallClient(private val e: Engine) {
     }
 
     fun onAudioState(peer: String, on: Boolean, reason: String?, listen: Boolean) {
-        if (peer != audioPeer) return
+        if (peer != audioPeer) {
+            // The phone carries the call audio here, but this device does not
+            // want it (any more): hand it back, or nobody hears the call.
+            if (on) e.send(peer, msg("audio", "on" to false))
+            return
+        }
         if (on) {
             listenOnly = listen
             synchronized(this) {

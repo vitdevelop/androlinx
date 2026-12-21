@@ -111,6 +111,13 @@ enum Cmd {
     },
     /// Send text to all devices as if it had been copied here.
     Clip { text: String },
+    /// Put the call popup away until the call ends (hide), or bring it back (show).
+    Popup { state: ShowHide },
+    /// Check that call audio can play and record here (plays silence for a few seconds).
+    SoundCheck {
+        #[arg(long, default_value_t = 3)]
+        seconds: u64,
+    },
     /// What was copied here and on the paired devices, newest first.
     History {
         /// Copy this entry again (its number in the list), here and on the paired devices.
@@ -126,6 +133,12 @@ enum Cmd {
 enum OnOff {
     On,
     Off,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum ShowHide {
+    Show,
+    Hide,
 }
 
 fn main() -> ExitCode {
@@ -173,6 +186,7 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Resume => call("unhold", None, false),
         Cmd::Merge => call("merge", None, false),
         Cmd::Audio { state } => simple(json!({"cmd": "audio", "on": matches!(state, OnOff::On)})),
+        Cmd::Popup { state } => simple(json!({"cmd": if matches!(state, ShowHide::Hide) { "popup_hide" } else { "popup_show" }})),
         Cmd::Mute { state } => simple(json!({"cmd": "mute", "on": matches!(state, OnOff::On)})),
         Cmd::Volume { percent } => simple(json!({"cmd": "volume", "value": percent as f64 / 100.0})),
         Cmd::Dtmf { digits } => simple(json!({"cmd": "dtmf", "digits": digits})),
@@ -200,6 +214,7 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Helper { serial, restart } => helper::run(serial, restart),
+        Cmd::SoundCheck { seconds } => tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(sound_check(seconds)),
         Cmd::Sms { to: None, .. } => {
             quiet_pipe();
             let list = listing("sms_threads")?;
@@ -312,6 +327,9 @@ fn print_status(st: &Value) {
     let short = |v: &Value| v.as_str().unwrap_or("").chars().take(8).collect::<String>();
     let list = |k: &str| st[k].as_array().cloned().unwrap_or_default();
     println!("This device: {} ({}), port {}", st["me"]["name"].as_str().unwrap_or("?"), short(&st["me"]["id"]), st["me"]["port"]);
+    if st["clipboard_sync"] == false {
+        println!("Clipboard sync: unavailable (this desktop does not let background programs use the clipboard)");
+    }
     println!("\nPaired devices:");
     for p in list("peers") {
         let state = if p["connected"] == true { "connected" } else { "offline" };
@@ -362,13 +380,38 @@ async fn run_daemon(opts: daemon::Options, mdns: bool) -> Result<()> {
     };
 
     let hub = daemon::Hub::new(me.clone(), opts, tx.clone());
+    // On Ctrl-C or SIGTERM: hand the call audio back to the phone and unload
+    // the voice processing before the connections close. This runs while the
+    // other branches below (the hub among them) still run.
+    let stop_tx = tx.clone();
+    let stopping = async move {
+        let r = stop_signal().await;
+        let (done, finished) = tokio::sync::oneshot::channel();
+        if stop_tx.send(daemon::Ev::Shutdown(done)).await.is_ok() {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(1), finished).await;
+        }
+        // Lets the connections write that message.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        r
+    };
     tokio::select! {
         _ = hub.run(rx) => Ok(()),
         r = net::listen(listener, me, tx.clone()) => r,
         r = ipc::serve(tx.clone()) => r,
         r = daemon::ticker(tx.clone()) => r,
-        _ = tokio::signal::ctrl_c() => Ok(()),
+        r = stopping => r,
     }
+}
+
+/// Ctrl-C, or SIGTERM from `systemctl --user stop` and session logout.
+async fn stop_signal() -> Result<()> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut term = signal(SignalKind::terminate())?;
+    tokio::select! {
+        r = tokio::signal::ctrl_c() => r?,
+        _ = term.recv() => {}
+    }
+    Ok(())
 }
 
 /// Asks the daemon for a list kept on the phone.
@@ -383,4 +426,37 @@ fn listing(what: &str) -> Result<Vec<serde_json::Value>> {
 /// Lets a listing piped into `head` end quietly instead of panicking.
 fn quiet_pipe() {
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+}
+
+/// Opens the call audio the way a call does, plays silence and counts what
+/// the microphone delivers. Nothing recorded is kept.
+async fn sound_check(seconds: u64) -> Result<()> {
+    let backend = audio::backend().context("neither PipeWire (pw-cat) nor PulseAudio (pacat) is installed")?;
+    println!("Sound server: {}", backend.name());
+    let (tx, mut rx) = mpsc::channel::<daemon::Ev>(64);
+    let io = audio::AudioIo::start(tx)?;
+    let chunk = vec![0u8; proto::AUDIO_CHUNK];
+    let frame = std::time::Duration::from_millis((proto::AUDIO_CHUNK as u64 * 1000) / (proto::AUDIO_RATE as u64 * 2));
+    let end = tokio::time::Instant::now() + std::time::Duration::from_secs(seconds);
+    let mut tick = tokio::time::interval(frame);
+    let (mut played, mut recorded) = (0u64, 0u64);
+    loop {
+        tokio::select! {
+            _ = tick.tick() => {
+                if tokio::time::Instant::now() >= end { break; }
+                io.play(chunk.clone());
+                played += 1;
+            }
+            Some(ev) = rx.recv() => if let daemon::Ev::Mic(pcm) = ev { recorded += pcm.len() as u64 },
+        }
+    }
+    drop(io);
+    let expected = seconds * proto::AUDIO_RATE as u64 * 2;
+    println!("Played: {played} chunks of silence");
+    println!("Recorded: {recorded} bytes ({}% of {seconds} s)", recorded * 100 / expected.max(1));
+    if recorded == 0 {
+        bail!("nothing was recorded: no microphone, or the sound server refused the stream");
+    }
+    println!("Call audio works here.");
+    Ok(())
 }

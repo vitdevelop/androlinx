@@ -27,6 +27,10 @@ class PeerConn(val socket: SSLSocket, val peerRaw: ByteArray, val addr: String, 
     var localAccept = false
     var remoteAccept = false
     @Volatile var ready = false
+    /** When the connection was set up. */
+    val since = android.os.SystemClock.elapsedRealtime()
+    /** When something last arrived on it. */
+    @Volatile var lastRx = since
 
     private val queue = LinkedBlockingQueue<Any>(512)
     private val writer = FrameWriter(socket.outputStream)
@@ -120,13 +124,33 @@ class Engine(val ctx: Context) {
     fun start() {
         if (started) return
         started = true
+        watchNetwork()
         thread(name = "server", isDaemon = true) { serve() }
         thread(name = "ping", isDaemon = true) {
+            var tick = 0
             while (true) {
-                Thread.sleep(8000)
+                Thread.sleep(2000)
+                tick++
                 val all = synchronized(this) { conns.values.toList() }
                 val ping = msg("ping")
-                all.forEach { it.send(ping) }
+                // The devices carrying call audio are pinged more often, so a
+                // dead connection shows within seconds: during a call, a few
+                // seconds without anything means the other side moved to
+                // another Wi-Fi access point. Closing the connection lets the
+                // new one take over the call audio (see CallProvider.onPeerGone).
+                val audio = setOfNotNull(
+                    provider.audioPeer?.takeIf { provider.audioOn },
+                    client.audioPeer?.takeIf { client.audioOn },
+                )
+                val now = android.os.SystemClock.elapsedRealtime()
+                all.forEach { c ->
+                    val inCall = c.peer in audio
+                    if (tick % 4 == 0 || inCall) c.send(ping)
+                    if (inCall && c.ready && now - c.lastRx > 6_000) {
+                        Log.w(TAG, "nothing from ${c.peer.take(8)} for 6 s during the call; closing the connection")
+                        c.close()
+                    }
+                }
             }
         }
         for (a in addresses) ensureDial(a)
@@ -249,7 +273,9 @@ class Engine(val ctx: Context) {
         try {
             val reader = FrameReader(s.inputStream)
             while (true) {
-                when (val f = reader.read() ?: break) {
+                val f = reader.read() ?: break
+                conn.lastRx = android.os.SystemClock.elapsedRealtime()
+                when (f) {
                     is Frame.Json -> onMessage(conn, f.obj)
                     is Frame.Audio -> onAudio(conn, f.pcm)
                 }
@@ -268,9 +294,13 @@ class Engine(val ctx: Context) {
         if (conn.dialed) addrPeer[conn.addr] = conn.peer
         // Two devices may dial each other at once. Keep the connection dialed
         // by the device with the smaller id, unless the old one is not that.
+        // That race only happens between connections a few seconds apart: a
+        // device connecting again later has lost the old connection (one of
+        // them moved to another Wi-Fi access point), so the new one wins.
         val preferredDialerIsMe = identity.idHex < conn.peer
         conns[conn.peer]?.let { old ->
-            val oldPreferred = old.dialed == preferredDialerIsMe
+            val young = android.os.SystemClock.elapsedRealtime() - old.since < 10_000
+            val oldPreferred = old.dialed == preferredDialerIsMe && young
             val newPreferred = conn.dialed == preferredDialerIsMe
             if (oldPreferred && !newPreferred) return false
             old.close()
@@ -381,6 +411,7 @@ class Engine(val ctx: Context) {
                     if (becameReady) onReady(conn)
                 } else {
                     Log.i(TAG, "${conn.peer.take(8)} declined pairing")
+                    leaving(conn.peer, "the device was unpaired")
                     unpair(conn)
                     conn.close()
                 }
@@ -400,13 +431,15 @@ class Engine(val ctx: Context) {
             "sms_send" -> SmsData.send(this, conn, m.optString("to"), m.optString("text"))
             "sms" -> messages.onIncoming(conn, m)
             "call" -> provider.onAction(m.optString("action"), m.optString("number"), m.optString("id").ifEmpty { null }, m.optString("key").ifEmpty { null })
-            "audio" -> provider.onAudioRequest(conn.peer, m.optBoolean("on"))
+            "audio" -> provider.onAudioRequest(conn.peer, m.optBoolean("on"), m.optBoolean("resume"))
             "audio_state" -> client.onAudioState(conn.peer, m.optBoolean("on"), m.optString("reason").ifEmpty { null }, m.optString("mode") == "listen")
         }
     }
 
     private fun onReady(conn: PeerConn) {
         provider.sendCallsTo(conn)
+        provider.onPeerReady(conn)
+        client.onPeerReady(conn)
         clip.onPeerReady(conn)
     }
 
@@ -439,17 +472,51 @@ class Engine(val ctx: Context) {
     private val retry = Object()
 
     /**
+     * When this device's address changes (it moved to another Wi-Fi access
+     * point, such as from a repeater to the router), connections are tried
+     * again at once instead of after the next wait: a call carried by another
+     * device then continues within seconds.
+     */
+    private fun watchNetwork() {
+        runCatching {
+            val cm = ctx.getSystemService(android.net.ConnectivityManager::class.java)
+            cm.registerDefaultNetworkCallback(object : android.net.ConnectivityManager.NetworkCallback() {
+                private var last: String? = null
+
+                override fun onLinkPropertiesChanged(network: android.net.Network, lp: android.net.LinkProperties) {
+                    val now = lp.linkAddresses.mapNotNull { it.address.hostAddress }.sorted().joinToString()
+                    val before = last
+                    last = now
+                    if (before != null && before != now) {
+                        Log.i(TAG, "network address changed: connecting again")
+                        main.post { reconnectNow() }
+                    }
+                }
+
+                override fun onLost(network: android.net.Network) {
+                    last = null
+                }
+            })
+        }.onFailure { Log.w(TAG, "cannot watch the network: $it") }
+    }
+
+    /**
      * The user asked for the current state: try the offline devices now
      * instead of at the next attempt, look for devices on the network again
      * (dropping ones that are gone), and re-check the SIM and the helper.
      */
     fun refresh() {
-        synchronized(this) { discovered.clear() }
-        synchronized(retry) { retry.notifyAll() }
-        discovery.refresh()
+        reconnectNow()
         provider.refreshRole()
         adb.auto()
         changed()
+    }
+
+    /** Tries the offline devices now and looks for devices on the network again. */
+    private fun reconnectNow() {
+        synchronized(this) { discovered.clear() }
+        synchronized(retry) { retry.notifyAll() }
+        discovery.refresh()
     }
 
     fun connect(address: String) {
@@ -482,11 +549,28 @@ class Engine(val ctx: Context) {
             }
             if (becameReady) onReady(conn)
         } else {
+            leaving(conn.peer, "the device was unpaired")
             conn.send(msg("pair", "accept" to false))
             unpair(conn)
             conn.closeGracefully()
         }
         changed()
+    }
+
+    /**
+     * A device is about to be disconnected on purpose: call audio it carries
+     * (or that this device carries for it) is handed back at once, without
+     * the wait meant for a connection lost on the way.
+     */
+    private fun leaving(peer: String, why: String) {
+        provider.releaseFor(peer, why)
+        client.releaseFor(peer)
+    }
+
+    /** This app is exiting: hand back all call audio before the connections close. */
+    fun goodbye() {
+        provider.audioPeer?.let { provider.releaseFor(it, "AndroLinx was closed on the phone") }
+        client.audioPeer?.let { client.releaseFor(it) }
     }
 
     /**
@@ -513,6 +597,7 @@ class Engine(val ctx: Context) {
             save()
             conns[peer]
         }
+        leaving(peer, "the device was unpaired")
         conn?.send(msg("pair", "accept" to false))
         conn?.closeGracefully()
         changed()

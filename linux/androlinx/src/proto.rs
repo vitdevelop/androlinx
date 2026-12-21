@@ -82,7 +82,13 @@ pub enum Msg {
         key: Option<String>,
     },
     /// Client asks the provider to route call audio to it (or stop).
-    Audio { on: bool },
+    /// `resume`: asked again after a lost connection, for the call it was
+    /// carrying; ignored by the phone when that call is over.
+    Audio {
+        on: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        resume: bool,
+    },
     AudioState {
         on: bool,
         #[serde(default)]

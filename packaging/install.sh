@@ -45,9 +45,9 @@ if [ -n "$missing" ]; then
     echo "  Debian/Ubuntu: apt install libgtk-3-0 libgtk-layer-shell0"
     echo "  Fedora:        dnf install gtk3 gtk-layer-shell"
 fi
-for tool in pw-cat; do
-    command -v "$tool" >/dev/null 2>&1 || echo "note: $tool (PipeWire) is not installed; calls cannot be taken on this computer without it"
-done
+if ! command -v pw-cat >/dev/null 2>&1 && ! command -v pacat >/dev/null 2>&1; then
+    echo "note: neither PipeWire (pw-cat) nor PulseAudio (pacat) is installed; calls cannot be taken on this computer without one"
+fi
 command -v adb >/dev/null 2>&1 || echo "note: adb is not installed; it is only needed to install the app or start its helper from this computer"
 case ":$PATH:" in
     *":$prefix/bin:"*) ;;

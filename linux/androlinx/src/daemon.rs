@@ -42,6 +42,8 @@ pub enum Ev {
     Mic(Vec<u8>),
     ShouldDial { addr: String, reply: oneshot::Sender<Dial> },
     Tick,
+    /// The daemon is stopping: hand the call audio back to the phone first.
+    Shutdown(oneshot::Sender<()>),
 }
 
 #[derive(Serialize, Deserialize, Clone, Default)]
@@ -81,7 +83,18 @@ struct Conn {
     remote_accept: bool,
     ready: bool,
     last_rx: Instant,
+    /// When the connection was set up.
+    since: Instant,
 }
+
+/// How often the daemon looks after its connections.
+const TICK: Duration = Duration::from_secs(2);
+
+/// Connections set up this close together are two devices dialing each other.
+const DIAL_RACE: Duration = Duration::from_secs(10);
+
+/// How long the call audio waits for a phone that lost its connection.
+const AUDIO_GRACE: Duration = Duration::from_secs(20);
 
 struct AudioSession {
     peer: String,
@@ -134,6 +147,17 @@ pub struct Hub {
     next_clip: u64,
     subs: Vec<mpsc::UnboundedSender<String>>,
     audio: Option<AudioSession>,
+    /// The phone carrying our call audio lost its connection at this moment
+    /// (often a switch between Wi-Fi access points): the call and its audio
+    /// are kept for [`AUDIO_GRACE`], since the phone usually comes back.
+    audio_lost: Option<(String, Instant)>,
+    ticks: u64,
+    /// Calls whose popup the user put away, by "peer/id". `true`: put away
+    /// while it rang ("Ignore"), which only covers the ringing; `false`: put
+    /// away during the call ("Hide"), until it ends or the tray brings it back.
+    hidden: HashMap<String, bool>,
+    /// Calls seen at the last update, by "peer/id": a call not among them is new.
+    seen_calls: HashSet<String>,
     muted: bool,
     /// Phones whose current call was answered, dialed or taken over from here.
     /// Calls handled on the phone itself are not worth a popup.
@@ -191,6 +215,10 @@ impl Hub {
             next_clip: 1,
             subs: Vec::new(),
             audio: None,
+            audio_lost: None,
+            ticks: 0,
+            hidden: HashMap::new(),
+            seen_calls: HashSet::new(),
             muted: false,
             engaged: HashSet::new(),
             ui: None,
@@ -353,8 +381,40 @@ impl Hub {
                 false
             }
             Ev::Tick => {
+                self.ticks += 1;
+                // The phone carrying the call audio is pinged more often, so
+                // it notices a dead connection within seconds as well.
+                let audio_peer = self.audio.as_ref().filter(|a| a.io.is_some()).map(|a| a.peer.clone());
+                let all = self.ticks.is_multiple_of(4);
                 for c in self.conns.values() {
-                    let _ = c.tx.try_send(Frame::Json(Msg::Ping));
+                    if all || audio_peer.as_ref() == Some(&c.peer) {
+                        let _ = c.tx.try_send(Frame::Json(Msg::Ping));
+                    }
+                }
+                // During a call the phone sends audio all the time: a few
+                // seconds without anything means the connection is dead (the
+                // phone moved to another access point), long before the read
+                // timeout would tell. Closing it lets the phone's new
+                // connection take over the call audio.
+                if let Some(a) = self.audio.as_ref().filter(|a| a.io.is_some()) {
+                    if let Some(c) = self.by_peer.get(&a.peer).and_then(|conn| self.conns.get(conn)) {
+                        if c.ready && c.last_rx.elapsed() > Duration::from_secs(5) {
+                            log::warn!("nothing from phone {} for 5 s during the call; closing the connection", short(&c.peer));
+                            c.kill.notify_one();
+                        }
+                    }
+                }
+                let mut changed = false;
+                if let Some((peer, _)) = self.audio_lost.take_if(|(_, t)| t.elapsed() > AUDIO_GRACE) {
+                    // Only while that phone is still away and its session is
+                    // still the one here (a newer one is not this wait's business).
+                    if !self.by_peer.contains_key(&peer) && self.audio.as_ref().is_some_and(|a| a.peer == peer) {
+                        log::info!("phone {} did not come back; the call audio is no longer here", short(&peer));
+                        self.audio = None;
+                        self.calls.remove(&peer);
+                        self.engaged.remove(&peer);
+                        changed = true;
+                    }
                 }
                 if let Some(ui) = &mut self.ui {
                     if !matches!(ui.try_wait(), Ok(None)) {
@@ -370,6 +430,14 @@ impl Hub {
                 }
                 // The window that was showing a call may have been closed.
                 self.maybe_spawn_ui();
+                changed
+            }
+            Ev::Shutdown(done) => {
+                if let Some(a) = self.audio.take() {
+                    log::info!("stopping: the call audio goes back to the phone");
+                    self.send_peer(&a.peer, Msg::Audio { on: false, resume: false });
+                }
+                let _ = done.send(());
                 false
             }
         }
@@ -386,9 +454,13 @@ impl Hub {
         }
         // Two devices may dial each other at once. Keep the connection dialed
         // by the device with the smaller id, unless the old one is not that.
+        // That race only happens between connections a few seconds apart: a
+        // device connecting again later has lost the old connection (it moved
+        // to another Wi-Fi access point), which may still look open here, so
+        // the new one wins.
         let preferred_dialer_is_me = self.my_id < peer;
         if let Some(old) = self.by_peer.get(&peer).copied() {
-            let old_preferred = self.conns.get(&old).is_some_and(|c| c.dialed == preferred_dialer_is_me);
+            let old_preferred = self.conns.get(&old).is_some_and(|c| c.dialed == preferred_dialer_is_me && c.since.elapsed() < DIAL_RACE);
             let new_preferred = dialed == preferred_dialer_is_me;
             if old_preferred && !new_preferred {
                 kill.notify_one();
@@ -423,6 +495,7 @@ impl Hub {
                 remote_accept: false,
                 ready: false,
                 last_rx: Instant::now(),
+                since: Instant::now(),
             },
         );
         let hello = Msg::Hello {
@@ -441,10 +514,17 @@ impl Hub {
         c.kill.notify_one();
         if self.by_peer.get(&c.peer) == Some(&conn) {
             self.by_peer.remove(&c.peer);
-            self.calls.remove(&c.peer);
-            self.engaged.remove(&c.peer);
-            if self.audio.as_ref().is_some_and(|a| a.peer == c.peer) {
-                self.audio = None;
+            if self.audio.as_ref().is_some_and(|a| a.peer == c.peer && a.io.is_some()) {
+                // Talking here: keep the call, the audio devices and the
+                // session; the phone keeps the call's audio for us as well.
+                log::info!("phone {} lost its connection during the call; waiting for it", short(&c.peer));
+                self.audio_lost = Some((c.peer.clone(), Instant::now()));
+            } else {
+                self.calls.remove(&c.peer);
+                self.engaged.remove(&c.peer);
+                if self.audio.as_ref().is_some_and(|a| a.peer == c.peer) {
+                    self.audio = None;
+                }
             }
             // Dropping the reply channels makes the waiting clients fail.
             self.pending.retain(|p| p.1 != c.peer);
@@ -453,8 +533,15 @@ impl Hub {
         true
     }
 
+    /// Closes a connection on purpose (unpairing): the call audio it
+    /// carried goes back to the phone at once, without waiting for it.
     fn drop_conn(&mut self, conn: u64) {
         if let Some(c) = self.conns.get(&conn) {
+            if self.audio.as_ref().is_some_and(|a| a.peer == c.peer) {
+                let _ = c.tx.try_send(Frame::Json(Msg::Audio { on: false, resume: false }));
+                self.audio = None;
+                self.audio_lost = None;
+            }
             c.kill.notify_one();
         }
         self.on_down(conn);
@@ -467,13 +554,25 @@ impl Hub {
         }
         c.ready = true;
         log::info!("paired and ready: {} ({})", c.name, short(&c.peer));
-        let entry = self.store.trusted.entry(c.peer.clone()).or_default();
-        entry.name = c.name.clone();
-        entry.kind = c.kind.clone();
-        if c.dialed {
-            entry.addr = Some(c.addr.clone());
+        let (peer, name, kind) = (c.peer.clone(), c.name.clone(), c.kind.clone());
+        let addr = c.dialed.then(|| c.addr.clone());
+        let entry = self.store.trusted.entry(peer.clone()).or_default();
+        entry.name = name;
+        entry.kind = kind;
+        if addr.is_some() {
+            entry.addr = addr;
         }
         self.save();
+        // Back after losing the connection while carrying its call: ask for
+        // the audio again. The phone confirms at once if it kept it for us,
+        // or starts it again if it had given up.
+        let waited = self.audio_lost.take_if(|(p, _)| *p == peer).is_some();
+        if self.audio.as_ref().is_some_and(|a| a.peer == peer && a.io.is_some()) {
+            if waited {
+                log::info!("phone {} is back; the call audio continues here", short(&peer));
+            }
+            self.send(conn, Msg::Audio { on: true, resume: true });
+        }
     }
 
     fn on_frame(&mut self, conn: u64, frame: Frame) -> bool {
@@ -582,7 +681,16 @@ impl Hub {
                 true
             }
             Frame::Json(Msg::AudioState { on, reason, mode }) => {
-                let Some(a) = self.audio.as_mut().filter(|a| a.peer == peer) else { return false };
+                let Some(a) = self.audio.as_mut().filter(|a| a.peer == peer) else {
+                    // The phone carries the call audio to us, but nothing here
+                    // wants it any more (it was handed back or given up while
+                    // the phone was away): stop it, or nobody hears the call.
+                    if on {
+                        log::info!("phone {} sends call audio that is not wanted here; handing it back", short(&peer));
+                        self.send_peer(&peer, Msg::Audio { on: false, resume: false });
+                    }
+                    return false;
+                };
                 if on {
                     a.listen_only = mode.as_deref() == Some("listen");
                     a.reason = None;
@@ -593,7 +701,7 @@ impl Hub {
                                 log::error!("call audio: {e:#}");
                                 a.reason = Some(e.to_string());
                                 // Nothing can play it here: leave the audio on the phone.
-                                self.send_peer(&peer, Msg::Audio { on: false });
+                                self.send_peer(&peer, Msg::Audio { on: false, resume: false });
                             }
                         }
                     }
@@ -662,6 +770,28 @@ impl Hub {
         let s = |k: &str| cmd.get(k).and_then(Value::as_str);
         match s("cmd").unwrap_or("") {
             "status" => (self.snapshot(), false),
+            "popup_hide" => {
+                // One call ("Ignore" on a ringing one), or every call in progress
+                // ("Hide"); a ringing call is only put away on its own.
+                let one = s("peer").zip(s("id")).map(|(p, i)| format!("{p}/{i}"));
+                for (peer, (list, _, _)) in &self.calls {
+                    for c in list {
+                        let key = format!("{peer}/{}", c.id);
+                        let wanted = match &one {
+                            Some(k) => *k == key,
+                            None => c.state != "ringing",
+                        };
+                        if wanted {
+                            self.hidden.insert(key, c.state == "ringing");
+                        }
+                    }
+                }
+                ok(true)
+            }
+            "popup_show" => {
+                self.hidden.clear();
+                ok(true)
+            }
             "connect" => {
                 let Some(addr) = s("addr") else { return err("missing addr") };
                 let addr = if addr.contains(':') { addr.to_string() } else { format!("{addr}:{}", crate::proto::DEFAULT_PORT) };
@@ -742,7 +872,8 @@ impl Hub {
                     let Some(peer) = self.provider_for("hangup", s("peer")) else { return err("no call in progress") };
                     self.audio_request(&peer);
                 } else if let Some(a) = self.audio.take() {
-                    self.send_peer(&a.peer, Msg::Audio { on: false });
+                    self.audio_lost = None;
+                    self.send_peer(&a.peer, Msg::Audio { on: false, resume: false });
                 }
                 ok(true)
             }
@@ -819,7 +950,7 @@ impl Hub {
     fn audio_request(&mut self, peer: &str) {
         if let Some(old) = self.audio.take() {
             if old.peer != peer {
-                self.send_peer(&old.peer, Msg::Audio { on: false });
+                self.send_peer(&old.peer, Msg::Audio { on: false, resume: false });
             } else if old.io.is_some() {
                 // Already carrying this call here.
                 self.audio = Some(old);
@@ -828,11 +959,12 @@ impl Hub {
             // Otherwise the audio was here and has moved to another device
             // (or could not start): ask for it again.
         }
+        self.audio_lost = None;
         self.muted = false;
         self.dtmf.clear();
         self.engaged.insert(peer.to_string());
         self.audio = Some(AudioSession { peer: peer.to_string(), io: None, reason: None, rx_frames: 0, tx_frames: 0, listen_only: false });
-        self.send_peer(peer, Msg::Audio { on: true });
+        self.send_peer(peer, Msg::Audio { on: true, resume: false });
     }
 
     fn snapshot(&self) -> Value {
@@ -871,8 +1003,9 @@ impl Hub {
         for (peer, (list, audio_cap, control)) in &self.calls {
             let peer_name = self.by_peer.get(peer).map(|c| self.conns[c].name.clone()).unwrap_or_default();
             for c in list {
+                let hidden = self.hidden.get(&format!("{peer}/{}", c.id)).is_some_and(|&while_ringing| !while_ringing || c.state == "ringing");
                 calls.push(json!({
-                    "peer": peer, "peer_name": peer_name, "id": c.id, "state": c.state,
+                    "peer": peer, "peer_name": peer_name, "id": c.id, "state": c.state, "hidden": hidden,
                     "number": c.number, "name": c.name, "incoming": c.incoming, "audio_cap": audio_cap,
                     "mine": self.engaged.contains(peer), "conference": c.conference, "can": c.can, "control": control,
                     "since": self.since.get(&(peer.clone(), c.id.clone())),
@@ -887,6 +1020,9 @@ impl Hub {
         json!({
             "ev": "state",
             "me": {"id": self.my_id, "name": self.opts.name, "port": self.opts.port},
+            // False when the desktop does not let a background program follow
+            // the clipboard (GNOME, X11 sessions) or it was switched off.
+            "clipboard_sync": self.clip.is_some(),
             "peers": peers, "pairing": pairing, "discovered": discovered, "calls": calls, "audio": audio,
             "clips": clips,
             "messages": self.inbox,
@@ -895,12 +1031,20 @@ impl Hub {
     }
 
     fn publish(&mut self) {
+        let now: HashSet<String> = self.calls.iter().flat_map(|(peer, (list, _, _))| list.iter().map(move |c| format!("{peer}/{}", c.id))).collect();
+        // A new call (ringing, or dialed) brings back a popup put away with
+        // "Hide", with every call on it; calls that ended need no memory of it.
+        if now.iter().any(|k| !self.seen_calls.contains(k)) {
+            self.hidden.retain(|_, while_ringing| *while_ringing);
+        }
+        self.hidden.retain(|key, _| now.contains(key));
+        self.seen_calls = now;
         let snap = self.snapshot();
         let line = snap.to_string();
         self.subs.retain(|s| s.send(line.clone()).is_ok());
 
         self.needs_ui = !self.inbox.is_empty()
-            || snap["calls"].as_array().is_some_and(|a| a.iter().any(|c| c["state"] == "ringing" || c["mine"] == true))
+            || snap["calls"].as_array().is_some_and(|a| a.iter().any(|c| c["hidden"] != true && (c["state"] == "ringing" || c["mine"] == true)))
             || snap["pairing"].as_array().is_some_and(|a| a.iter().any(|p| p["accepted"] == false));
         self.maybe_spawn_ui();
     }
@@ -928,7 +1072,7 @@ fn spawn_ui() -> Option<Child> {
 }
 
 pub async fn ticker(tx: mpsc::Sender<Ev>) -> Result<()> {
-    let mut t = tokio::time::interval(Duration::from_secs(8));
+    let mut t = tokio::time::interval(TICK);
     loop {
         t.tick().await;
         tx.send(Ev::Tick).await?;

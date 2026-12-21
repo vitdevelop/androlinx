@@ -45,7 +45,13 @@ struct Tray {
     connected: bool,
     devices: Vec<(String, bool)>,
     calls: usize,
+    /// The daemon follows the clipboard of this desktop.
+    clipboard_sync: bool,
     ringing: bool,
+    /// The call in progress, for the tooltip: "Call with Alice since 14:05 · talking here".
+    call_text: Option<String>,
+    /// The popup of a call in progress was put away ("Hide").
+    call_hidden: bool,
     /// Recently copied texts: id and the beginning of each.
     clips: Vec<(u64, String)>,
     /// The daemon, when this process started it.
@@ -83,6 +89,7 @@ impl Tray {
     fn apply(&mut self, st: &Value) {
         let empty = Vec::new();
         self.connected = true;
+        self.clipboard_sync = st["clipboard_sync"] != false;
         self.devices = st["peers"]
             .as_array()
             .unwrap_or(&empty)
@@ -98,6 +105,20 @@ impl Tray {
             .collect();
         self.calls = calls.len();
         self.ringing = calls.iter().any(|c| c["state"] == "ringing");
+        self.call_hidden = calls.iter().any(|c| c["hidden"] == true && c["state"] != "ringing");
+        let current = calls.iter().find(|c| c["state"] == "active").or_else(|| calls.iter().find(|c| c["state"] != "ringing"));
+        self.call_text = current.map(|c| {
+            let who = [&c["name"], &c["number"]].iter().filter_map(|v| v.as_str()).find(|s| !s.is_empty()).unwrap_or("unknown number").to_string();
+            let since = c["since"]
+                .as_i64()
+                .and_then(|ms| glib::DateTime::from_unix_local(ms / 1000).ok())
+                .and_then(|t| t.format("%H:%M").ok())
+                .map(|t| format!(" since {t}"))
+                .unwrap_or_default();
+            let audio = &st["audio"];
+            let here = audio["on"] == true && audio["peer"] == c["peer"];
+            format!("Call with {who}{since} · {}", if here { "talking here" } else { "audio on the phone" })
+        });
     }
 
     fn quit(&mut self) {
@@ -140,6 +161,9 @@ impl ksni::Tray for Tray {
         let online = self.devices.iter().any(|d| d.1);
         vec![icon(if self.ringing {
             (0xc0, 0x39, 0x2b)
+        } else if self.call_text.is_some() {
+            // A call in progress, also when its popup is put away.
+            (0xb7, 0x79, 0x1f)
         } else if online {
             (0x1f, 0x8a, 0x4c)
         } else {
@@ -151,17 +175,33 @@ impl ksni::Tray for Tray {
         let n = self.devices.iter().filter(|d| d.1).count();
         let description = if !self.connected {
             "Daemon is not running".to_string()
+        } else if let Some(call) = &self.call_text {
+            if self.call_hidden {
+                format!("{call}\nClick to show the call")
+            } else {
+                call.clone()
+            }
         } else if self.calls > 0 {
-            "Call in progress".to_string()
+            "Incoming call".to_string()
+        } else if !self.clipboard_sync {
+            format!("{n} device(s) connected · clipboard sync is not available on this desktop")
         } else {
             format!("{n} device(s) connected")
         };
         ksni::ToolTip { title: "AndroLinx".into(), description, ..Default::default() }
     }
 
-    /// Left click: opens the phone panel, or closes it when it is open.
+    fn watcher_offline(&self, _reason: ksni::OfflineReason) -> bool {
+        eprintln!("androlinx-ui: no system tray on this desktop yet; the icon appears when there is one (on GNOME: the AppIndicator extension)");
+        true
+    }
+
+    /// Left click: brings back the popup of a call that was put away;
+    /// otherwise opens the phone panel, or closes it when it is open.
     fn activate(&mut self, _x: i32, _y: i32) {
-        if !self.close_panel() {
+        if self.call_hidden {
+            crate::send(json!({"cmd": "popup_show"}));
+        } else if !self.close_panel() {
             self.open_panel();
         }
     }
@@ -174,13 +214,25 @@ impl ksni::Tray for Tray {
 
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
         use ksni::menu::*;
-        let mut items: Vec<ksni::MenuItem<Self>> = vec![StandardItem {
+        let mut items: Vec<ksni::MenuItem<Self>> = Vec::new();
+        if self.call_hidden {
+            items.push(
+                StandardItem {
+                    label: "Show call".into(),
+                    icon_name: "call-start".into(),
+                    activate: Box::new(|_| crate::send(json!({"cmd": "popup_show"}))),
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
+        items.push(StandardItem {
             label: "Keypad, contacts, recent calls".into(),
             icon_name: "call-start".into(),
             activate: Box::new(|t: &mut Self| t.open_panel()),
             ..Default::default()
         }
-        .into()];
+        .into());
         if self.calls > 0 {
             items.push(
                 StandardItem {
@@ -296,7 +348,10 @@ pub fn run() -> ! {
             }
         }
     }
-    let handle = match tray.spawn() {
+    // Without a tray host (GNOME without the AppIndicator extension) the tray
+    // keeps running anyway: the daemon it started stays up, calls still open
+    // the popup, and the icon appears once a host does.
+    let handle = match tray.assume_sni_available(true).spawn() {
         Ok(h) => h,
         Err(e) => {
             eprintln!("androlinx-ui: no system tray available: {e}");
@@ -320,6 +375,8 @@ pub fn run() -> ! {
             t.devices.clear();
             t.calls = 0;
             t.ringing = false;
+            t.call_text = None;
+            t.call_hidden = false;
         });
         thread::sleep(Duration::from_secs(3));
     }

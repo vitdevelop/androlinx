@@ -42,6 +42,9 @@ class App : Application() {
          */
         fun exit(ctx: Context) {
             prefs(ctx).edit().putBoolean(PREF_EXITED, true).commit()
+            // Call audio carried to or from another device comes back first;
+            // the messages go out in the moment before the process ends.
+            engine.goodbye()
             engine.helper.park()
             ctx.stopService(Intent(ctx, SyncService::class.java))
             ctx.getSystemService(android.app.NotificationManager::class.java).cancelAll()

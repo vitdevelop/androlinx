@@ -76,7 +76,8 @@ class CallProvider(private val e: Engine) {
     /** Device that asked for the call audio, if any. */
     @Volatile var audioPeer: String? = null
         private set
-    private var audioOn = false
+    @Volatile var audioOn = false
+        private set
     private var audioMode = "full"
 
     fun setEnabled(on: Boolean) {
@@ -262,8 +263,25 @@ class CallProvider(private val e: Engine) {
 
     // ---- call audio ------------------------------------------------------
 
-    fun onAudioRequest(peer: String, on: Boolean) {
+    /** [resume]: asked again after a lost connection, for the call the device was carrying. */
+    fun onAudioRequest(peer: String, on: Boolean, resume: Boolean = false) {
         if (!enabled) return
+        if (on && resume) {
+            // Only for audio this phone kept for that very device while it was
+            // away. Once the wait is over the call is back at the handset (or
+            // over, or it is another call by now), and it must not be pulled
+            // away from whoever is talking there.
+            val current = audioPeer
+            val why = when {
+                current == peer -> null
+                current != null -> "moved to another device"
+                else -> "the call audio went back to the phone"
+            }
+            if (why != null) {
+                e.send(peer, msg("audio_state", "on" to false, "reason" to why))
+                return
+            }
+        }
         if (!on) {
             if (audioPeer == peer) {
                 e.helper.command("audio_stop")
@@ -336,11 +354,56 @@ class CallProvider(private val e: Engine) {
         e.conn(peer)?.sendAudio(pcm)
     }
 
+    /** Counts losses of the audio device's connection; a newer one cancels an older wait. */
+    private var lostTurn = 0
+
+    /**
+     * The device carrying the call audio lost its connection. That happens
+     * when this phone moves between Wi-Fi access points (a repeater and the
+     * router), and the device is back a few seconds later: the call audio stays
+     * away from the phone for [AUDIO_GRACE_MS], and only then returns to it.
+     */
     fun onPeerGone(peer: String) {
-        if (audioPeer == peer) endAudio(null)
+        if (audioPeer != peer) return
+        if (!audioOn || synchronized(this) { state } != TelephonyManager.CALL_STATE_OFFHOOK) {
+            endAudio(null)
+            return
+        }
+        val turn = synchronized(this) { ++lostTurn }
+        Log.i(TAG, "audio device ${peer.take(8)} lost its connection; keeping the call audio for it")
+        e.main.postDelayed({
+            if (synchronized(this) { lostTurn } == turn && audioPeer == peer && e.conn(peer) == null) {
+                Log.i(TAG, "audio device ${peer.take(8)} did not come back; call audio back to the phone")
+                endAudio(null)
+            }
+        }, AUDIO_GRACE_MS)
+    }
+
+    /**
+     * The device is being disconnected on purpose (unpaired, or this app
+     * exits): the call audio comes back to the phone now, and the device is
+     * told so, instead of waiting for it to return.
+     */
+    fun releaseFor(peer: String, why: String) {
+        if (audioPeer != peer) return
+        synchronized(this) { lostTurn++ }
+        endAudio(why)
+    }
+
+    /** A device is connected (again): if it carries the call audio, it continues there. */
+    fun onPeerReady(conn: PeerConn) {
+        if (audioPeer != conn.peer || !audioOn) return
+        synchronized(this) { lostTurn++ }
+        Log.i(TAG, "audio device ${conn.peer.take(8)} is back; call audio continues there")
+        conn.send(msg("audio_state", "on" to true, "mode" to audioMode))
     }
 
     @Synchronized
     fun statusJson(): JSONObject = JSONObject().put("enabled", enabled).put("sim", hasSim).put("control", control).put("registered", registered)
         .put("state", state).put("number", number).put("audio_peer", audioPeer ?: JSONObject.NULL).put("audio_on", audioOn)
+
+    companion object {
+        /** How long the call audio waits for a device that lost its connection. */
+        const val AUDIO_GRACE_MS = 20_000L
+    }
 }
