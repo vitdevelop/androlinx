@@ -162,8 +162,23 @@ adb install app/build/outputs/apk/release/app-release.apk
 Install the same APK on the phone and on any tablet.
 
 `scripts/package.sh` does both and writes the packages described above to
-`dist/`. Pushing a tag such as `v0.2.0` makes GitHub build them and attach
-them to a release (`.github/workflows/release.yml`).
+`dist/`.
+
+To make a release, set the new version everywhere with
+`scripts/bump-version.sh 0.3.0`, commit, and push a matching tag:
+
+```sh
+scripts/bump-version.sh 0.3.0
+git commit -am "Release 0.3.0"
+git tag -a v0.3.0 -m "AndroLinx 0.3.0"
+git push origin main v0.3.0
+```
+
+GitHub then builds the packages and attaches them to the release
+(`.github/workflows/release.yml`); it stops if the tag and the version in the
+files differ. The app's version code follows its version (0.3.0 → 300), so
+each release installs over the one before, provided both are signed with the
+same key.
 
 ## First use
 

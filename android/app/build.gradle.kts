@@ -11,8 +11,10 @@ android {
         applicationId = "dev.androlinx"
         minSdk = 31
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.2.0"
+        // Set with scripts/bump-version.sh. The version code follows it
+        // (1.2.3 -> 10203), so that every release can update the one before.
+        versionName = "0.3.0"
+        versionCode = versionName!!.split(".").map(String::toInt).let { (major, minor, patch) -> major * 10000 + minor * 100 + patch }
         // The adb client's TLS library ships native code; phones and the x86 emulator are enough.
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
     }
