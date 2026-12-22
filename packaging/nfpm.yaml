@@ -1,0 +1,87 @@
+# The .deb, .rpm and Arch packages. scripts/package.sh runs nfpm with this file
+# in a folder that holds the finished programs, and sets VERSION and ARCH.
+# See https://nfpm.goreleaser.com
+name: androlinx
+arch: ${ARCH}
+version: ${VERSION}
+release: "1"
+section: net
+priority: optional
+maintainer: vitdevelop <vitdevelop@users.noreply.github.com>
+description: Take calls, share the clipboard and read text messages of an Android phone
+homepage: https://github.com/vitdevelop/androlinx
+license: GPL-3.0-or-later
+
+contents:
+  - src: androlinx
+    dst: /usr/bin/androlinx
+    file_info: { mode: 0755 }
+  - src: androlinx-ui
+    dst: /usr/bin/androlinx-ui
+    file_info: { mode: 0755 }
+  - src: androlinx.desktop
+    dst: /usr/share/applications/androlinx.desktop
+    file_info: { mode: 0644 }
+  - src: androlinx.service
+    dst: /usr/lib/systemd/user/androlinx.service
+    file_info: { mode: 0644 }
+  - src: NOTICE
+    dst: /usr/share/doc/androlinx/NOTICE
+    file_info: { mode: 0644 }
+    packager: rpm
+  - src: NOTICE
+    dst: /usr/share/doc/androlinx/NOTICE
+    file_info: { mode: 0644 }
+    packager: archlinux
+  - src: copyright
+    dst: /usr/share/doc/androlinx/copyright
+    file_info: { mode: 0644 }
+    packager: deb
+  - src: LICENSE
+    dst: /usr/share/licenses/androlinx/LICENSE
+    type: license
+    file_info: { mode: 0644 }
+    packager: rpm
+  - src: LICENSE
+    dst: /usr/share/licenses/androlinx/LICENSE
+    file_info: { mode: 0644 }
+    packager: archlinux
+
+# The programs are built on Ubuntu 22.04, which sets the oldest C library.
+overrides:
+  deb:
+    depends:
+      - libc6 (>= 2.35)
+      - libgcc-s1
+      - libgtk-3-0t64 | libgtk-3-0
+      - libgtk-layer-shell0
+    recommends:
+      # The sound of calls: pw-cat, or pacat.
+      - pipewire-bin | pulseaudio-utils
+      - adb
+  rpm:
+    # By what they contain: Fedora and openSUSE give the packages other names.
+    depends:
+      - glibc >= 2.35
+      - libgcc_s.so.1()(64bit)
+      - libgtk-3.so.0()(64bit)
+      - libgtk-layer-shell.so.0()(64bit)
+    recommends:
+      - /usr/bin/pw-cat
+      - /usr/bin/adb
+  archlinux:
+    depends:
+      - glibc
+      - gcc-libs
+      - gtk3
+      - gtk-layer-shell
+
+rpm:
+  summary: Take calls, share the clipboard and read text messages of an Android phone
+  group: Applications/Internet
+  # Not the name of the computer that builds it.
+  buildhost: androlinx
+  packager: vitdevelop <vitdevelop@users.noreply.github.com>
+
+archlinux:
+  packager: vitdevelop <vitdevelop@users.noreply.github.com>

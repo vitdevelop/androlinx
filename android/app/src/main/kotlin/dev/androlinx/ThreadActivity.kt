@@ -54,7 +54,8 @@ class ThreadActivity : Activity() {
         }
         val send = roundButton(R.drawable.ic_send, null, tint(R.color.accent), tint(R.color.on_accent), 48) { send() }
         root.addView(
-            row(field.weight(), send.startMargin(8)).apply { gravity = Gravity.BOTTOM },
+            if (SmsData.canAnswer(address)) row(field.weight(), send.startMargin(8)).apply { gravity = Gravity.BOTTOM }
+            else text("This sender has no number, so there is no way to answer.", 13f, dim = true),
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) },
         )
         setScreen(root, scroll = false)
@@ -160,7 +161,7 @@ class ThreadActivity : Activity() {
                 content.postDelayed({ load() }, 600)
                 content.postDelayed({ load() }, 2500)
             } else {
-                Toast.makeText(this, "Not sent: $error", Toast.LENGTH_LONG).show()
+                Toast.makeText(this, "${e.messages.notSent(error)}: $error", Toast.LENGTH_LONG).show()
             }
         }
     }

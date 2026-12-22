@@ -68,7 +68,9 @@ class CallClient(private val e: Engine) {
     private var io: ClientAudio? = null
     /** Key tones waiting to go out in place of microphone audio. */
     private val tones = java.util.concurrent.ConcurrentLinkedQueue<ByteArray>()
-    private val waiting = HashMap<String, MutableList<(JSONArray?, String?) -> Unit>>()
+    /** Questions to the phone that wait for an answer, by the number each has. */
+    private val waiting = LinkedHashMap<Long, Question>()
+    private var nextRef = 1L
     private val main = android.os.Handler(android.os.Looper.getMainLooper())
 
     init {
@@ -121,7 +123,11 @@ class CallClient(private val e: Engine) {
     /** Counts losses of the phone's connection while talking here; a newer one cancels an older wait. */
     private var lostTurn = 0
 
-    fun onPeerGone(peer: String) {
+    fun onPeerGone(gone: PeerConn) {
+        val peer = gone.peer
+        lost(gone)
+        // Back already, over a new connection: what is known came through that.
+        if (e.conn(peer) != null) return
         if (audioPeer == peer && audioOn) {
             // Talking here and the phone is gone for a moment (it moved between
             // Wi-Fi access points): the call, the microphone and the speaker
@@ -154,6 +160,7 @@ class CallClient(private val e: Engine) {
 
     /** The phone is connected (again): if the call was being talked on here, ask for its audio again. */
     fun onPeerReady(conn: PeerConn) {
+        unanswered(conn)
         if (audioPeer != conn.peer) return
         synchronized(this) { lostTurn++ }
         Log.i(TAG, "phone ${conn.peer.take(8)} is back; asking for the call audio again")
@@ -204,21 +211,85 @@ class CallClient(private val e: Engine) {
             cb(null, "No paired phone is connected")
             return
         }
-        synchronized(waiting) { waiting.getOrPut(what) { mutableListOf() }.add(cb) }
-        e.send(peer, if (arg == null) msg("query", "what" to what) else msg("query", "what" to what, "arg" to arg))
-        // A phone running an older version never answers.
-        main.postDelayed({ onData(what, null, "The phone did not answer") }, 10_000)
+        ask(peer, what, if (arg == null) msg("query", "what" to what) else msg("query", "what" to what, "arg" to arg), 10_000, cb)
     }
 
-    /** Waits for an answer named `what` that was asked for by other means than [query]. */
-    fun expect(what: String, cb: (JSONArray?, String?) -> Unit) {
-        synchronized(waiting) { waiting.getOrPut(what) { mutableListOf() }.add(cb) }
-        main.postDelayed({ onData(what, null, "The phone did not answer") }, 70_000)
+    /** Something asked of a phone. [msg] is what is still to be sent: it waits for the question before. */
+    private class Question(val what: String, val about: String, val peer: String, val numbered: Boolean, val patience: Long, var msg: JSONObject?, var conn: PeerConn?, val cb: (JSONArray?, String?) -> Unit)
+
+    /**
+     * Asks [peer] something that it answers with `data` named [what]. A phone
+     * with an older app does not repeat the number of a question and answers in
+     * any order: it gets one question of a kind at a time.
+     */
+    fun ask(peer: String, what: String, m: JSONObject, patience: Long, cb: (JSONArray?, String?) -> Unit) {
+        val numbered = e.conn(peer)?.caps?.contains("ref") == true
+        val now = synchronized(waiting) {
+            val ref = nextRef++
+            val busy = !numbered && waiting.values.any { it.what == what && it.peer == peer }
+            waiting[ref] = Question(what, m.optString("arg"), peer, numbered, patience, if (busy) m.withRef(ref) else null, e.conn(peer), cb)
+            if (busy) null else ref
+        }
+        if (now != null) put(now, peer, m.withRef(now), patience)
     }
 
-    fun onData(what: String, list: JSONArray?, error: String?) {
-        val cbs = synchronized(waiting) { waiting.remove(what) } ?: return
-        main.post { cbs.forEach { it(list, if (list == null) error ?: "failed" else null) } }
+    private fun put(ref: Long, peer: String, m: JSONObject, patience: Long) {
+        // Gone in this very moment: it was certainly not sent.
+        if (!e.send(peer, m)) return answered(ref, null, GONE)
+        main.postDelayed({ answered(ref, null, SILENT) }, patience)
+    }
+
+    /** Hands the answer over, and asks what has waited for this one. */
+    private fun answered(ref: Long, list: JSONArray?, error: String?) {
+        var next: (() -> Unit)? = null
+        val q = synchronized(waiting) {
+            val q = waiting.remove(ref) ?: return
+            // Taken out under the lock: nobody else can send it as well.
+            waiting.entries.firstOrNull { it.value.what == q.what && it.value.peer == q.peer && it.value.msg != null }?.let { (r, n) ->
+                val m = n.msg!!
+                n.msg = null
+                n.conn = e.conn(n.peer)
+                next = { put(r, n.peer, m, n.patience) }
+            }
+            q
+        }
+        next?.invoke()
+        main.post { q.cb(list, if (list == null) error ?: "failed" else null) }
+    }
+
+    /** The connection [gone] has ended, and perhaps a new one is there by now. */
+    private fun lost(gone: PeerConn) {
+        e.conn(gone.peer)?.let { return unanswered(it) }
+        val all = synchronized(waiting) {
+            waiting.filterValues { it.peer == gone.peer && (it.conn === gone || it.conn == null || it.msg != null) }.also { it.keys.forEach(waiting::remove) }.values.toList()
+        }
+        // What still waited for its turn was certainly not sent.
+        all.forEach { q -> main.post { q.cb(null, if (q.msg == null) LOST else GONE) } }
+    }
+
+    /**
+     * Questions that were asked on a connection that is gone get no answer.
+     * Those asked on [now], the connection that is there by now, do.
+     */
+    private fun unanswered(now: PeerConn) {
+        while (true) {
+            // One after the other: the next one may have waited for this one.
+            val old = synchronized(waiting) { waiting.entries.firstOrNull { (_, q) -> q.peer == now.peer && q.msg == null && q.conn !== now }?.key } ?: return
+            answered(old, null, LOST)
+        }
+    }
+
+    fun onData(what: String, about: String, peer: String, ref: Long, list: JSONArray?, error: String?) {
+        // An older app does not repeat the number, but it does say which
+        // conversation this is: an answer that comes after its question was
+        // given up must not be taken for the next one's.
+        val key = synchronized(waiting) {
+            // Only the phone that was asked can answer.
+            if (ref != 0L) ref.takeIf { waiting[it]?.let { q -> q.what == what && q.peer == peer } == true } else waiting.entries.firstOrNull { (_, q) ->
+                q.what == what && q.peer == peer && q.msg == null && !q.numbered && (about.isEmpty() || q.about.isEmpty() || q.about == about)
+            }?.key
+        }
+        if (key != null) answered(key, list, error)
     }
 
     /** Dials through the first connected phone that shares its calls. */
@@ -383,6 +454,13 @@ class CallClient(private val e: Engine) {
         const val CH_RING = "calls_incoming"
         const val CH_ONGOING = "calls_ongoing"
         const val NOTIFICATION_ID = 2
+
+        // The phone did not say how it went: what was asked for may have been done.
+        const val LOST = "The connection to the phone was lost"
+        const val SILENT = "The phone did not answer"
+
+        // Not asked at all.
+        private const val GONE = "The phone is not connected"
     }
 }
 

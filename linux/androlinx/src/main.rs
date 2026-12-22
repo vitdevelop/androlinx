@@ -1,11 +1,13 @@
 mod audio;
 mod clipboard;
+mod clipboard_x11;
 mod daemon;
 mod discovery;
 mod helper;
 mod ipc;
 mod net;
 mod proto;
+mod questions;
 mod tls;
 
 use std::{path::PathBuf, process::ExitCode, sync::Arc};
@@ -328,7 +330,7 @@ fn print_status(st: &Value) {
     let list = |k: &str| st[k].as_array().cloned().unwrap_or_default();
     println!("This device: {} ({}), port {}", st["me"]["name"].as_str().unwrap_or("?"), short(&st["me"]["id"]), st["me"]["port"]);
     if st["clipboard_sync"] == false {
-        println!("Clipboard sync: unavailable (this desktop does not let background programs use the clipboard)");
+        println!("Clipboard sync: unavailable ({})", st["clipboard_problem"].as_str().unwrap_or("switched off"));
     }
     println!("\nPaired devices:");
     for p in list("peers") {

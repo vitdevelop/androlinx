@@ -1,18 +1,26 @@
-//! Popup for incoming calls, calls in progress and pairing requests.
+//! The windows of AndroLinx: a popup for incoming calls, calls in progress,
+//! arrived messages and pairing requests, and the phone panel.
 //!
-//! A layer-shell surface in the top right corner. The daemon starts it when
-//! there is something to show and it exits when there is nothing left.
+//! A layer-shell surface in the top right corner. The daemon starts the popup
+//! when there is something to show and it exits when there is nothing left.
 //! `androlinx-ui tray` is the launcher entry: tray icon, daemon, phone helper.
-//! `androlinx-ui phone` is the phone panel: keypad, contacts, recent calls and
-//! every call in progress, including ones being taken on the phone itself.
-//! Running it again closes the panel that is open.
+//! `androlinx-ui phone` is the phone panel: search, recent calls and messages,
+//! contacts, clipboard history, keypad, and every call in progress, including
+//! ones being taken on the phone itself. Running it again closes the panel
+//! that is open.
 
+mod cards;
+mod icons;
 mod messages;
+mod numbers;
 mod phone;
+mod replies;
+mod style;
 mod tray;
+mod widgets;
 
 use std::{
-    cell::RefCell,
+    cell::Cell,
     io::{BufRead, BufReader, Write},
     os::unix::net::UnixStream,
     path::PathBuf,
@@ -24,65 +32,8 @@ use gtk::prelude::*;
 use gtk_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use serde_json::{json, Value};
 
-const CSS: &str = r#"
-window { background: transparent; }
-window.plain { background: #14171c; }
-.card {
-    background: #1d2128;
-    color: #e8eaed;
-    border: 1px solid #39404b;
-    border-radius: 10px;
-    padding: 14px 16px;
-}
-.title { font-size: 11px; color: #9aa3b0; }
-.who { font-size: 18px; font-weight: bold; }
-.sub { font-size: 12px; color: #9aa3b0; }
-.code { font-size: 22px; font-weight: bold; letter-spacing: 4px; }
-button { border-radius: 8px; padding: 6px 14px; border: none; background-image: none;
-         background-color: #343b46; color: #e8eaed; box-shadow: none; text-shadow: none; }
-button { transition: background-color 90ms ease-out; }
-button:hover { background-color: #424a57; }
-button.good { background-color: #1f8a4c; }
-button.good:hover { background-color: #25a45b; }
-button.bad { background-color: #c0392b; }
-button.bad:hover { background-color: #d9463a; }
-button.on { background-color: #b7791f; }
-button.on:hover { background-color: #cf8c2a; }
-button.small { padding: 1px 8px; min-height: 0; margin: -3px -6px -3px 0; font-size: 11px;
-               background-color: transparent; color: #9aa3b0; }
-button.small:hover { background-color: #2a3038; color: #e8eaed; }
-.banner { background: #3a2f16; color: #f0d48a; border-radius: 8px; padding: 8px 10px; font-size: 12px; }
-.rowtitle { font-size: 14px; }
-.star { color: #e0b341; }
-.in { color: #9aa3b0; }
-.out { color: #25a45b; }
-.missed { color: #d9463a; }
-button.key { font-size: 18px; padding: 10px 0; }
-list { background: transparent; }
-list row { padding: 6px 4px; border-bottom: 1px solid #2a3038; color: #e8eaed; }
-list row:hover { background-color: #2a3038; }
-stackswitcher button { padding: 6px 8px; border-radius: 8px; margin-right: 6px; }
-scale { padding: 2px 0; }
-scale trough { background-color: #343b46; min-height: 4px; border-radius: 2px; }
-scale highlight { background-color: #25a45b; border-radius: 2px; }
-scale slider { background-color: #e8eaed; min-width: 14px; min-height: 14px; border-radius: 7px; border: none; box-shadow: none; }
-stackswitcher button:checked { background-color: #4a5464; }
-scrolledwindow, viewport { background: transparent; border: none; }
-.msg { font-size: 13px; color: #e6e9ee; }
-.msgtime { font-size: 10px; color: #9aa3b0; }
-.bubble-in { background-color: #2a3038; border-radius: 12px; padding: 6px 10px; margin-right: 40px; }
-.bubble-out { background-color: #1f6b3f; border-radius: 12px; padding: 6px 10px; margin-left: 40px; }
-/* Pressed states come last: a pressed button is also hovered. */
-button:active { background-color: #232830; color: #ffffff; }
-button.good:active { background-color: #16683a; }
-button.bad:active { background-color: #8f2a20; }
-button.on:active { background-color: #8a5b17; }
-button.small:active { background-color: #232830; }
-list row:active { background-color: #39404b; }
-stackswitcher button:active { background-color: #232830; }
-entry { border-radius: 8px; padding: 6px 10px; background: #12151a; color: #e8eaed;
-        border: 1px solid #39404b; font-size: 16px; }
-"#;
+/// How wide the popup and the panel are.
+const WIDTH: i32 = 384;
 
 pub(crate) fn socket_path() -> PathBuf {
     if let Some(p) = std::env::var_os("ANDROLINX_SOCK") {
@@ -92,295 +43,94 @@ pub(crate) fn socket_path() -> PathBuf {
     dir.join("androlinx.sock")
 }
 
-pub(crate) fn send(cmd: Value) {
-    thread::spawn(move || {
-        if let Ok(mut s) = UnixStream::connect(socket_path()) {
-            let _ = writeln!(s, "{cmd}");
-            let mut reply = String::new();
-            let _ = BufReader::new(s).read_line(&mut reply);
-        }
-    });
+/// Sends a command and waits for the daemon's answer.
+fn send_now(cmd: &Value) -> Option<Value> {
+    let mut s = UnixStream::connect(socket_path()).ok()?;
+    writeln!(s, "{cmd}").ok()?;
+    let mut reply = String::new();
+    BufReader::new(s).read_line(&mut reply).ok()?;
+    serde_json::from_str(&reply).ok()
 }
 
-/// Sends a command and waits for the daemon's answer: for the moment
-/// before this process exits, when a thread would not get to send it.
-fn send_now(cmd: &Value) {
-    if let Ok(mut s) = UnixStream::connect(socket_path()) {
-        let _ = writeln!(s, "{cmd}");
-        let mut reply = String::new();
-        let _ = BufReader::new(s).read_line(&mut reply);
-    }
+/// What the thread that sends commands is told.
+enum Order {
+    /// A command, and who wants to know the answer.
+    Command(Value, Option<glib::Sender<Value>>),
+    /// Everything before this has been sent.
+    Done(std::sync::mpsc::Sender<()>),
 }
 
-pub(crate) fn label(text: &str, class: &str) -> gtk::Label {
-    let l = gtk::Label::new(Some(text));
-    l.set_halign(gtk::Align::Start);
-    l.set_xalign(0.0);
-    l.set_line_wrap(true);
-    l.set_max_width_chars(34);
-    l.style_context().add_class(class);
-    l
-}
-
-fn button(text: &str, class: Option<&str>, cmd: Value) -> gtk::Button {
-    let b = gtk::Button::with_label(text);
-    if let Some(c) = class {
-        b.style_context().add_class(c);
-    }
-    b.set_can_focus(false);
-    b.connect_clicked(move |_| send(cmd.clone()));
-    b
-}
-
-/// A card: text rows, then rows of buttons (each row shares the width evenly).
-fn card(rows: &[&gtk::Widget], buttons: Vec<Vec<gtk::Button>>) -> gtk::Box {
-    let b = gtk::Box::new(gtk::Orientation::Vertical, 6);
-    b.style_context().add_class("card");
-    for r in rows {
-        b.add(*r);
-    }
-    for (i, line) in buttons.into_iter().filter(|l| !l.is_empty()).enumerate() {
-        let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        row.set_margin_top(if i == 0 { 12 } else { 2 });
-        row.set_homogeneous(true);
-        for btn in line {
-            row.add(&btn);
-        }
-        b.add(&row);
-    }
-    b
-}
-
-/// `2:05` or `1:02:05` since a Unix time in milliseconds.
-fn elapsed(since_ms: i64) -> String {
-    let secs = ((glib::real_time() / 1000 - since_ms) / 1000).max(0);
-    if secs >= 3600 {
-        format!("{}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60)
-    } else {
-        format!("{}:{:02}", secs / 60, secs % 60)
-    }
-}
-
-/// Labels that show a running call time, refreshed every second.
-type Timers = Rc<RefCell<Vec<(gtk::Label, String, i64)>>>;
-
-fn who(call: &Value) -> String {
-    let name = call["name"].as_str().unwrap_or("");
-    let number = call["number"].as_str().unwrap_or("");
-    match (name.is_empty(), number.is_empty()) {
-        (false, _) => name.to_string(),
-        (true, false) => number.to_string(),
-        (true, true) => "Unknown number".to_string(),
-    }
-}
-
-/// Slider for how loud the caller is on this computer.
-fn volume_row(current: f64) -> gtk::Box {
-    let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    row.set_margin_top(6);
-    let l = label("Volume", "sub");
-    let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.5, 5.0, 0.25);
-    scale.set_value(current);
-    scale.set_draw_value(false);
-    scale.set_hexpand(true);
-    scale.set_can_focus(false);
-    scale.connect_value_changed(|s| send(json!({"cmd": "volume", "value": s.value()})));
-    row.add(&l);
-    row.add(&scale);
-    row
-}
-
-type Redraw = Rc<dyn Fn()>;
-
-/// Whether something waits for an answer: a call that rings or a device
-/// that asks to be paired.
-fn urgent(st: &Value) -> bool {
-    let any = |key: &str, f: &dyn Fn(&Value) -> bool| st[key].as_array().is_some_and(|a| a.iter().any(f));
-    any("calls", &|c| c["state"] == "ringing") || any("pairing", &|p| p["accepted"] != true)
-}
-
-/// What the window shows besides pairing requests.
-#[derive(Clone, Copy, PartialEq)]
-enum Mode {
-    /// Ringing calls and calls handled from this computer.
-    Auto,
-    /// Every call, including ones being taken on the phone (`androlinx-ui calls`).
-    AllCalls,
-}
-
-/// Fills `list` from a state snapshot and returns the number of cards.
-fn rebuild(list: &gtk::Box, st: &Value, mode: Mode, timers: &Timers, open: &Rc<dyn Fn(String)>) -> usize {
-    for child in list.children() {
-        list.remove(&child);
-    }
-    timers.borrow_mut().clear();
-    let mut n = 0;
-    let empty = Vec::new();
-
-    for p in st["pairing"].as_array().unwrap_or(&empty) {
-        if p["accepted"] == true {
-            continue;
-        }
-        let id = p["id"].as_str().unwrap_or("").to_string();
-        let title = label("PAIRING REQUEST", "title");
-        let name = label(p["name"].as_str().unwrap_or("Unknown device"), "who");
-        let code = label(p["code"].as_str().unwrap_or(""), "code");
-        let hint = label("Accept only if the other device shows the same code.", "sub");
-        list.add(&card(
-            &[title.upcast_ref(), name.upcast_ref(), code.upcast_ref(), hint.upcast_ref()],
-            vec![vec![
-                button("Accept", Some("good"), json!({"cmd": "pair", "id": id, "accept": true})),
-                button("Reject", None, json!({"cmd": "pair", "id": id, "accept": false})),
-            ]],
-        ));
-        n += 1;
-    }
-
-    for m in st["messages"].as_array().unwrap_or(&empty) {
-        let address = m["address"].as_str().unwrap_or("").to_string();
-        let who = m["name"].as_str().filter(|n| !n.is_empty()).unwrap_or(&address).to_string();
-        let title = label("MESSAGE", "title");
-        let name = label(&who, "who");
-        let via = label(&format!("via {}", m["via"].as_str().unwrap_or("phone")), "sub");
-        let body = label(m["text"].as_str().unwrap_or(""), "msg");
-        let reply = gtk::Button::with_label("Reply");
-        reply.style_context().add_class("good");
-        reply.set_can_focus(false);
-        {
-            let open = open.clone();
-            let address = address.clone();
-            reply.connect_clicked(move |_| open(address.clone()));
-        }
-        list.add(&card(
-            &[title.upcast_ref(), name.upcast_ref(), via.upcast_ref(), body.upcast_ref()],
-            vec![vec![reply, button("Dismiss", None, json!({"cmd": "sms_dismiss", "id": m["id"]}))]],
-        ));
-        n += 1;
-    }
-
-    let audio = &st["audio"];
-    // The call that needs a decision first, then the one being talked on.
-    let mut calls: Vec<&Value> = st["calls"].as_array().unwrap_or(&empty).iter().collect();
-    calls.sort_by_key(|c| match c["state"].as_str() {
-        Some("ringing") => 0,
-        Some("held") => 2,
-        _ => 1,
-    });
-    let talking = calls.iter().any(|c| c["state"] == "active");
-    // One "Hide" for the popup, on the first call in progress.
-    let mut hide_offered = false;
-    for c in calls {
-        let peer = c["peer"].as_str().unwrap_or("").to_string();
-        // Put away from the popup ("Ignore", "Hide"); the panel shows every call.
-        if mode == Mode::Auto && (c["hidden"] == true || (c["state"] != "ringing" && c["mine"] != true)) {
-            continue;
-        }
-        let via = format!("via {}", c["peer_name"].as_str().unwrap_or("phone"));
-        let name = label(&who(c), "who");
-        let state = c["state"].as_str().unwrap_or("");
-        let id = c["id"].as_str().unwrap_or("").to_string();
-        let can = |what: &str| c["can"].as_array().is_some_and(|a| a.iter().any(|x| x == what));
-        // On a phone with call control every action names its call.
-        let act = |action: &str| {
-            if c["control"] == true {
-                json!({"cmd": "call", "action": action, "peer": peer, "id": id})
-            } else {
-                json!({"cmd": "call", "action": action, "peer": peer})
-            }
-        };
-        let hangup = |text: &str| button(text, Some("bad"), act("hangup"));
-        let (title, mut sub, buttons): (String, String, Vec<Vec<gtk::Button>>) = match state {
-            "ringing" => {
-                let mut b = vec![
-                    button("Answer", Some("good"), json!({"cmd": "call", "action": "answer", "peer": peer})),
-                    button("Decline", Some("bad"), json!({"cmd": "call", "action": "reject", "peer": peer})),
-                ];
-                if mode == Mode::Auto {
-                    // Keeps ringing on the phone; only this popup goes away.
-                    // (The panel was opened on purpose and shows every call.)
-                    b.push(button("Ignore", None, json!({"cmd": "popup_hide", "peer": peer, "id": id})));
-                }
-                ("INCOMING CALL".into(), via, vec![b])
-            }
-            "dialing" => ("CALLING…".into(), via, vec![vec![hangup("Hang up")]]),
-            "held" => {
-                let mut b = Vec::new();
-                if can("unhold") {
-                    // With another call up, taking this one back puts that one on hold.
-                    b.push(button(if talking { "Swap" } else { "Resume" }, Some("good"), act("unhold")));
-                }
-                b.push(hangup("End"));
-                ("ON HOLD".into(), via, vec![b])
-            }
-            _ => {
-                let here = audio["peer"] == c["peer"];
-                let on = here && audio["on"] == true;
-                let muted = audio["muted"] == true;
-                let mut b = Vec::new();
-                let listen_only = audio["listen_only"] == true;
-                if on && !listen_only {
-                    b.push(button(if muted { "Unmute" } else { "Mute" }, muted.then_some("on"), json!({"cmd": "mute", "on": !muted})));
-                }
-                if can("hold") {
-                    b.push(button("Hold", None, act("hold")));
-                }
-                if can("merge") {
-                    b.push(button("Merge", None, act("merge")));
-                }
-                if on {
-                    b.push(button("To phone", None, json!({"cmd": "audio", "on": false})));
-                } else if c["audio_cap"] != "none" {
-                    b.push(button("Talk here", Some("good"), json!({"cmd": "audio", "on": true, "peer": peer})));
-                }
-                let sub = if on && listen_only {
-                    format!("{via} · listening here, speak into the phone")
-                } else if on {
-                    format!("{via} · audio on this computer{}", if muted { " (muted)" } else { "" })
-                } else if here {
-                    match audio["reason"].as_str() {
-                        Some(r) => format!("{via} · audio stays on the phone: {r}"),
-                        None => format!("{via} · connecting audio…"),
+fn orders() -> &'static std::sync::mpsc::Sender<Order> {
+    static ORDERS: std::sync::OnceLock<std::sync::mpsc::Sender<Order>> = std::sync::OnceLock::new();
+    ORDERS.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            for order in rx {
+                match order {
+                    Order::Command(cmd, tell) => {
+                        let answer = send_now(&cmd);
+                        if let Some(tx) = tell {
+                            let _ = tx.send(answer.unwrap_or_else(no_answer));
+                        }
                     }
-                } else {
-                    format!("{via} · audio on the phone")
-                };
-                let title = if c["conference"] == true { "CONFERENCE" } else { "CALL" };
-                (title.into(), sub, vec![b, vec![hangup("Hang up")]])
+                    Order::Done(tx) => drop(tx.send(())),
+                }
             }
-        };
-        if state != "active" && state != "held" && c["audio_cap"] == "none" {
-            sub.push_str(" · audio will stay on the phone");
+        });
+        tx
+    })
+}
+
+/// Sends a command, one after the other in the order they were given.
+pub(crate) fn send(cmd: Value) {
+    let _ = orders().send(Order::Command(cmd, None));
+}
+
+fn no_answer() -> Value {
+    json!({"ok": false, "error": "the daemon did not answer"})
+}
+
+/// Like `send`; `done` gets the answer, in the main loop.
+pub(crate) fn send_and(cmd: Value, done: impl FnOnce(Value) + 'static) {
+    let _ = orders().send(Order::Command(cmd, Some(once(done))));
+}
+
+/// A way to call `done` in the main loop from another thread, once.
+#[allow(deprecated)]
+fn once(done: impl FnOnce(Value) + 'static) -> glib::Sender<Value> {
+    let (tx, rx) = glib::MainContext::channel::<Value>(glib::Priority::DEFAULT);
+    let mut done = Some(done);
+    rx.attach(None, move |r| {
+        if let Some(f) = done.take() {
+            f(r);
         }
-        let title_label = label(&title, "title");
-        if let Some(since) = c["since"].as_i64().filter(|_| state == "active" || state == "held") {
-            title_label.set_text(&format!("{title} · {}", elapsed(since)));
-            timers.borrow_mut().push((title_label.clone(), title.clone(), since));
-        }
-        let head: gtk::Widget = if mode == Mode::Auto && state != "ringing" && !hide_offered {
-            // Out of the way until the call ends; the tray icon brings it back.
-            hide_offered = true;
-            let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-            title_label.set_hexpand(true);
-            row.add(&title_label);
-            let hide = button("Hide", Some("small"), json!({"cmd": "popup_hide"}));
-            hide.set_tooltip_text(Some("Hide until the call ends. The tray icon brings it back."));
-            hide.set_valign(gtk::Align::Center);
-            row.add(&hide);
-            row.upcast()
-        } else {
-            title_label.upcast()
-        };
-        let sub = label(&sub, "sub");
-        let mut rows: Vec<gtk::Widget> = vec![head, name.upcast(), sub.upcast()];
-        if state == "active" && audio["peer"] == c["peer"] && audio["on"] == true {
-            rows.push(volume_row(audio["volume"].as_f64().unwrap_or(1.0)).upcast());
-        }
-        let refs: Vec<&gtk::Widget> = rows.iter().collect();
-        list.add(&card(&refs, buttons));
-        n += 1;
+        glib::ControlFlow::Break
+    });
+    tx
+}
+
+/// Waits until the commands are sent: the process is about to end.
+fn finish_sending() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    if orders().send(Order::Done(tx)).is_ok() {
+        let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
     }
-    list.show_all();
-    n
+}
+
+/// Sends a command; `done` gets the answer, in the main loop.
+pub(crate) fn ask(cmd: Value, done: impl FnOnce(Value) + 'static) {
+    let tx = once(done);
+    thread::spawn(move || {
+        let _ = tx.send(send_now(&cmd).unwrap_or_else(no_answer));
+    });
+}
+
+/// Why a command failed, for people.
+pub(crate) fn why(reply: &Value) -> String {
+    match reply["error"].as_str().unwrap_or("failed") {
+        "unknown command" => "restart the AndroLinx daemon to use this".to_string(),
+        e => e.to_string(),
+    }
 }
 
 fn main() {
@@ -390,13 +140,28 @@ fn main() {
     }
     // `dial` and `calls` were separate popups once; both are the panel now.
     let panel_mode = matches!(arg.as_deref(), Some("phone" | "dial" | "calls"));
-    let mode = if panel_mode { Mode::AllCalls } else { Mode::Auto };
     // One panel at a time; asking for it again closes the one that is open.
-    let _lock = panel_mode.then(panel_lock);
+    // Asked for a certain conversation, it takes the place of that one.
+    let _lock = panel_mode.then(|| panel_lock(std::env::args().nth(3).is_some()));
     if gtk::init().is_err() {
+        if through_x11() {
+            // No Xwayland after all: an ordinary Wayland window then.
+            restart(false);
+        }
         eprintln!("androlinx-ui: cannot open display");
         std::process::exit(1);
     }
+    // Layered (always on top, in a corner, no title bar) where the desktop
+    // offers wlr-layer-shell: wlroots-based compositors, KDE, COSMIC. GNOME and
+    // X11 sessions do not. There the panel is an ordinary window, and the popup
+    // an X11 one, on GNOME through Xwayland: a Wayland window could not appear
+    // without taking the keyboard from what is being typed.
+    let layered = gtk_layer_shell::is_supported();
+    let on_wayland = gtk::gdk::Display::default().is_some_and(|d| d.backend().is_wayland());
+    if !panel_mode && !layered && on_wayland && std::env::var_os("DISPLAY").is_some() && std::env::var_os(X11).is_none() {
+        restart(true);
+    }
+    let corner = !panel_mode && !layered && !on_wayland;
 
     let stream = match UnixStream::connect(socket_path()) {
         Ok(s) => s,
@@ -406,7 +171,7 @@ fn main() {
         }
     };
     let mut w = stream.try_clone().expect("clone socket");
-    let _ = writeln!(w, "{}", json!({"cmd": "subscribe", "ui": true}));
+    let _ = writeln!(w, "{}", json!({"cmd": "subscribe", "ui": !panel_mode || layered, "panel": panel_mode && layered}));
 
     #[allow(deprecated)]
     let (tx, rx) = glib::MainContext::channel::<Option<String>>(glib::Priority::DEFAULT);
@@ -424,33 +189,19 @@ fn main() {
         let _ = tx.send(None);
     });
 
-    let provider = gtk::CssProvider::new();
-    // A plain colour behind the cards instead of the desktop showing through
-    // (for taking pictures of the window).
-    let css = match std::env::var("ANDROLINX_UI_BACKDROP") {
-        Ok(colour) => format!("{CSS}\n.backdrop {{ background: {colour}; padding: 14px; }}"),
-        Err(_) => CSS.to_string(),
-    };
-    provider.load_from_data(css.as_bytes()).expect("css");
-    if let Some(screen) = gtk::gdk::Screen::default() {
-        gtk::StyleContext::add_provider_for_screen(&screen, &provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
-    }
+    style::install();
 
     let window = gtk::Window::new(gtk::WindowType::Toplevel);
-    // Layered (always on top, in a corner, no title bar) where the desktop
-    // offers wlr-layer-shell: wlroots-based compositors, KDE, COSMIC. GNOME and
-    // X11 sessions do not; there it is an ordinary window that the desktop places.
-    let layered = gtk_layer_shell::is_supported();
     if layered {
         window.init_layer_shell();
         window.set_namespace("androlinx");
         // Above ordinary windows, but under the menus of a bar or tray; raised
-        // over everything only while something needs an answer (see `urgent`).
+        // over everything only while something needs an answer (see `cards::urgent`).
         window.set_layer(Layer::Top);
         window.set_anchor(Edge::Top, true);
         window.set_anchor(Edge::Right, true);
-        window.set_layer_shell_margin(Edge::Top, 16);
-        window.set_layer_shell_margin(Edge::Right, 16);
+        window.set_layer_shell_margin(Edge::Top, 12);
+        window.set_layer_shell_margin(Edge::Right, 12);
         // The panel takes the keyboard when it opens, so a number can be typed
         // at once. A compositor may leave the keyboard with such a surface for as
         // long as it exists, so when the pointer leaves, the surface is replaced
@@ -459,7 +210,7 @@ fn main() {
         window.set_keyboard_mode(if panel_mode { KeyboardMode::Exclusive } else { KeyboardMode::None });
         if panel_mode {
             let debug = std::env::var_os("ANDROLINX_DEBUG").is_some();
-            let grabbing = Rc::new(std::cell::Cell::new(true));
+            let grabbing = Rc::new(Cell::new(true));
             window.add_events(gtk::gdk::EventMask::LEAVE_NOTIFY_MASK | gtk::gdk::EventMask::ENTER_NOTIFY_MASK);
             window.connect_leave_notify_event(move |w, ev| {
                 if debug {
@@ -488,122 +239,179 @@ fn main() {
         window.set_title(if panel_mode { "AndroLinx: phone" } else { "AndroLinx" });
         window.set_icon_name(Some("phone"));
         window.set_keep_above(true);
-        window.set_position(gtk::WindowPosition::Center);
         window.set_resizable(false);
-        if !panel_mode {
-            // A ringing call or a pairing request should come to the front.
-            window.set_type_hint(gtk::gdk::WindowTypeHint::Dialog);
+        if corner {
+            // Like the notifications of the desktop: on top, on every
+            // workspace, in no window list, and the keyboard stays where it is
+            // until the popup is clicked.
+            window.set_type_hint(gtk::gdk::WindowTypeHint::Notification);
+            window.set_decorated(false);
+            window.set_skip_taskbar_hint(true);
+            window.set_skip_pager_hint(true);
+            window.set_focus_on_map(false);
+            window.stick();
+            window.connect_size_allocate(|w, size| {
+                let Some(monitor) = w.display().primary_monitor().or_else(|| w.display().monitor(0)) else { return };
+                let area = monitor.workarea();
+                w.move_(area.x() + area.width() - size.width() - 12, area.y() + 12);
+            });
+        } else {
+            window.set_position(gtk::WindowPosition::Center);
+            if !panel_mode {
+                // A ringing call or a pairing request should come to the front.
+                window.set_type_hint(gtk::gdk::WindowTypeHint::Dialog);
+            }
         }
     }
-    if layered {
+    if layered || corner {
+        window.style_context().add_class("al-clear");
         window.set_app_paintable(true);
         if let Some(visual) = gtk::prelude::WidgetExt::screen(&window).and_then(|s| s.rgba_visual()) {
             window.set_visual(Some(&visual));
         }
     } else {
-        window.style_context().add_class("plain");
+        window.style_context().add_class("al-plain");
     }
-    window.set_width_request(340);
+    window.set_width_request(WIDTH);
 
     let root = gtk::Box::new(gtk::Orientation::Vertical, 10);
-    let list = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    root.style_context().add_class("al");
     if std::env::var_os("ANDROLINX_UI_BACKDROP").is_some() {
         root.style_context().add_class("backdrop");
     }
     window.add(&root);
 
+    // From the popup, a conversation opens in the panel; the popup then makes
+    // way for it (see "panel" below).
+    let cards = cards::Cards::new(panel_mode, |address: &str, peer: &str| {
+        if let Ok(me) = std::env::current_exe() {
+            let mut c = std::process::Command::new(me);
+            if through_x11() {
+                // Only the popup needs that.
+                c.env_remove("GDK_BACKEND").env_remove(X11);
+            }
+            // Also without an address it is given: a panel that is open already
+            // is then replaced, not closed.
+            c.args(["phone", "messages", address, peer]);
+            let _ = c.spawn();
+        }
+    });
     // Calls come first: with a call up, its controls are what is reached for.
-    root.add(&list);
-    let panel = panel_mode.then(phone::Panel::new);
+    root.add(&cards.list);
+    let panel = panel_mode.then(|| phone::Panel::new(cards.clone(), layered));
     if let Some(p) = &panel {
         root.add(&p.root);
         let p = p.clone();
-        window.connect_key_press_event(move |_, key| {
-            if key.keyval() == gtk::gdk::keys::constants::Escape {
-                gtk::main_quit();
-            } else if let Some(c) = key.keyval().to_unicode() {
-                p.typed(c);
+        let q = p.clone();
+        window.connect_is_active_notify(move |_| q.read_here());
+        let q = p.clone();
+        gtk::gdk::Event::set_handler(Some(move |e: &mut gtk::gdk::Event| {
+            use gtk::gdk::EventType::{ButtonPress, KeyPress, MotionNotify, Scroll, TouchBegin};
+            if matches!(e.event_type(), ButtonPress | KeyPress | MotionNotify | Scroll | TouchBegin) {
+                q.attend();
+            }
+            gtk::main_do_event(e);
+        }));
+        window.connect_key_press_event(move |_, key| if p.key_pressed(key) { glib::Propagation::Stop } else { glib::Propagation::Proceed });
+    }
+
+    // The popup never takes the keyboard by itself, so that a message that
+    // arrives does not catch what is typed elsewhere, also when it appears
+    // under the pointer. It asks for it when the pointer is moved in the reply
+    // field, so that a click there gives it the keyboard. KDE gives it at once
+    // when it is asked, without a click: there the click itself has to ask.
+    // (Tried on Sway, Hyprland, niri, labwc, river, Wayfire, KDE and COSMIC.)
+    let on_click = layered && is_kde();
+    let clicked = Rc::new(Cell::new(false));
+    let keyboard: Rc<dyn Fn()> = {
+        let (window, cards, clicked, asked) = (window.clone(), Rc::downgrade(&cards), clicked.clone(), Cell::new(false));
+        Rc::new(move || {
+            let Some(cards) = cards.upgrade().filter(|_| layered && !panel_mode) else { return };
+            let (field, typing) = cards.reply_field();
+            let want = field && (typing || clicked.get() || (!on_click && cards.in_field()));
+            if asked.replace(want) != want {
+                window.set_keyboard_mode(if want { KeyboardMode::OnDemand } else { KeyboardMode::None });
+            }
+        })
+    };
+    {
+        let (k, clicked) = (keyboard.clone(), clicked.clone());
+        cards.connect_pressed(move |click| {
+            if click {
+                clicked.set(true);
+            }
+            k();
+        });
+    }
+    if layered && !panel_mode {
+        window.add_events(gtk::gdk::EventMask::LEAVE_NOTIFY_MASK);
+        let k = keyboard.clone();
+        window.connect_leave_notify_event(move |_, ev| {
+            if ev.detail() != gtk::gdk::NotifyType::Inferior {
+                clicked.set(false);
+                k();
             }
             glib::Propagation::Proceed
         });
     }
 
     {
-        let last: Rc<RefCell<Value>> = Rc::new(RefCell::new(Value::Null));
-        let timers: Timers = Rc::new(RefCell::new(Vec::new()));
-        {
-            let timers = timers.clone();
-            glib::timeout_add_seconds_local(1, move || {
-                for (l, title, since) in timers.borrow().iter() {
-                    l.set_text(&format!("{title} · {}", elapsed(*since)));
+        let (window, cards_state) = (window.clone(), Rc::downgrade(&cards));
+        let layer = Cell::new(Layer::Top);
+        let resized = panel.clone();
+        let content = root.clone();
+        cards.connect_changed(move |shown| {
+            keyboard();
+            // A ringing call or a pairing request must be seen, also over a
+            // full-screen window. Anything else (a call in progress, a
+            // message, the panel) stays a layer lower, so that it does not
+            // cover the tray's menu.
+            let now_urgent = cards_state.upgrade().is_some_and(|c| cards::urgent(&c.state()));
+            let want = if now_urgent { Layer::Overlay } else { Layer::Top };
+            if layer.replace(want) != want {
+                if layered {
+                    window.set_layer(want);
+                } else if corner {
+                    // On top already.
+                } else if now_urgent {
+                    // As near to "on top" as an ordinary window gets.
+                    window.present();
+                    window.set_urgency_hint(true);
+                } else {
+                    window.set_urgency_hint(false);
                 }
-                glib::ControlFlow::Continue
-            });
-        }
-        // Redraws from the last snapshot; quits when nothing is left to show.
-        // "Reply" on a message card: the conversation in the panel, which
-        // is this window or a new one.
-        let open: Rc<dyn Fn(String)> = match &panel {
-            Some(p) => {
-                let p = p.clone();
-                Rc::new(move |address: String| p.open_messages(&address))
             }
-            None => Rc::new(|address: String| {
-                if let Ok(me) = std::env::current_exe() {
-                    let _ = std::process::Command::new(me).args(["phone", "messages", &address]).spawn();
-                }
-            }),
-        };
-        let layer = std::cell::Cell::new(Layer::Top);
-        let draw: Redraw = {
-            let (list, window, last) = (list.clone(), window.clone(), last.clone());
-            Rc::new(move || {
-                let cards = rebuild(&list, &last.borrow(), mode, &timers, &open);
-                // A ringing call or a pairing request must be seen, also over a
-                // full-screen window. Anything else (a call in progress, a
-                // message, the panel) stays a layer lower, so that it does not
-                // cover the tray's menu.
-                let now_urgent = urgent(&last.borrow());
-                let want = if now_urgent { Layer::Overlay } else { Layer::Top };
-                if layer.replace(want) != want {
-                    if layered {
-                        window.set_layer(want);
-                    } else if now_urgent {
-                        // As near to "on top" as an ordinary window gets.
-                        window.present();
-                        window.set_urgency_hint(true);
-                    } else {
-                        window.set_urgency_hint(false);
-                    }
-                }
-                if cards == 0 && !panel_mode {
-                    gtk::main_quit();
-                }
-                // Shrink back after cards disappear.
-                window.resize(340, 1);
-            })
-        };
-
-        if !layered {
-            // An ordinary window has a close button. Closing the panel ends
-            // it; closing the popup puts away what it shows, as "Hide",
-            // "Ignore" and "Dismiss" do, or the daemon would open it again.
-            let last = last.clone();
-            window.connect_delete_event(move |_, _| {
-                if mode == Mode::Auto {
-                    let st = last.borrow();
-                    for c in st["calls"].as_array().into_iter().flatten().filter(|c| c["hidden"] != true) {
-                        send_now(&json!({"cmd": "popup_hide", "peer": c["peer"], "id": c["id"]}));
-                    }
-                    for m in st["messages"].as_array().into_iter().flatten() {
-                        send_now(&json!({"cmd": "sms_dismiss", "id": m["id"]}));
-                    }
-                }
+            if shown == 0 && !panel_mode {
                 gtk::main_quit();
-                glib::Propagation::Proceed
-            });
-        }
-        let panel_for_state = panel.clone();
+            }
+            if let Some(p) = &resized {
+                p.fit();
+            }
+            // As high as the cards need, also lower than before.
+            window.resize(WIDTH, content.preferred_height_for_width(WIDTH).1.max(1));
+            if shown > 0 && !window.is_visible() {
+                window.show();
+            }
+        });
+    }
+
+    if !layered {
+        // An ordinary window has a close button. Closing the panel ends it;
+        // closing the popup puts away what it shows, as "Hide", "Ignore" and
+        // "Dismiss" do, or the daemon would open it again.
+        let cards = cards.clone();
+        window.connect_delete_event(move |_, _| {
+            if !panel_mode {
+                for cmd in cards.dismissals() {
+                    send_now(&cmd);
+                }
+            }
+            gtk::main_quit();
+            glib::Propagation::Proceed
+        });
+    }
+    {
+        let panel = panel.clone();
         rx.attach(None, move |msg| {
             let Some(line) = msg else {
                 gtk::main_quit();
@@ -613,32 +421,86 @@ fn main() {
             if st["ev"] != "state" {
                 return glib::ControlFlow::Continue;
             }
-            if let Some(p) = &panel_for_state {
+            if !panel_mode && st["panel"] == true {
+                // The panel sits in the same corner and shows the calls and
+                // messages too. When it is closed the daemon starts the popup
+                // again; what was typed here is with the daemon.
+                gtk::main_quit();
+                return glib::ControlFlow::Break;
+            }
+            cards.update(st.clone());
+            if let Some(p) = &panel {
                 p.on_state(&st);
             }
-            *last.borrow_mut() = st;
-            draw();
             glib::ControlFlow::Continue
         });
     }
 
-    window.show_all();
+    // The popup appears with its first card. An empty window that is painted
+    // before that is never painted again: the compositor does not ask for the
+    // next picture of a window without content, and GTK waits for that. The
+    // controls of a call would stay invisible.
+    root.show_all();
+    if panel_mode {
+        window.show();
+    }
     if let Some(p) = &panel {
         if let Some(page) = std::env::args().nth(2) {
             p.show_page(&page);
-            // `phone messages <number>` opens that conversation.
+            // `phone messages <number> [<phone>]` opens that conversation.
             if let (true, Some(address)) = (page == "messages", std::env::args().nth(3)) {
-                p.open_messages(&address);
+                p.open_messages(&address, std::env::args().nth(4).filter(|p| !p.is_empty()).as_deref());
             }
         }
         p.focus();
     }
+    // The tray and a second start of the panel close it this way.
+    glib::unix_signal_add_local(libc::SIGTERM, || {
+        gtk::main_quit();
+        glib::ControlFlow::Break
+    });
     gtk::main();
+    finish_sending();
+}
+
+/// Whether KDE's compositor shows this window. It is asked itself: the
+/// environment does not always tell, for example a daemon started by systemd.
+fn is_kde() -> bool {
+    use glib::translate::ToGlibPtr;
+    extern "C" {
+        fn gdk_wayland_display_query_registry(display: *mut gtk::gdk::ffi::GdkDisplay, global: *const std::ffi::c_char) -> glib::ffi::gboolean;
+    }
+    let Some(display) = gtk::gdk::Display::default().filter(|d| d.backend().is_wayland()) else { return false };
+    // Safety: a Wayland display, as the function wants it, and a C string.
+    unsafe { gdk_wayland_display_query_registry(display.to_glib_none().0, c"org_kde_plasma_shell".as_ptr()) != glib::ffi::GFALSE }
+}
+
+/// Set in the popup's environment once it was decided whether it goes through
+/// Xwayland: "yes" or "no".
+const X11: &str = "ANDROLINX_UI_X11";
+
+fn through_x11() -> bool {
+    std::env::var_os(X11).is_some_and(|v| v == "yes")
+}
+
+/// Starts this program anew in the same process, on X11 or not: GTK chooses
+/// only once. Returns when that is not possible.
+fn restart(x11: bool) {
+    use std::os::unix::process::CommandExt;
+    let Ok(me) = std::env::current_exe() else { return };
+    let mut c = std::process::Command::new(me);
+    c.args(std::env::args_os().skip(1)).env(X11, if x11 { "yes" } else { "no" });
+    if x11 {
+        c.env("GDK_BACKEND", "x11");
+    } else {
+        c.env_remove("GDK_BACKEND");
+    }
+    eprintln!("androlinx-ui: {}", c.exec());
 }
 
 /// Takes the panel's lock. If a panel is already open it is closed instead
 /// and this process exits, so the same command toggles the panel.
-fn panel_lock() -> std::fs::File {
+fn panel_lock(replace: bool) -> std::fs::File {
     use std::os::fd::AsRawFd;
     let path = socket_path().with_file_name("androlinx-phone.lock");
     let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path).expect("open lock file");
@@ -646,7 +508,17 @@ fn panel_lock() -> std::fs::File {
         if let Some(pid) = std::fs::read_to_string(&path).ok().and_then(|s| s.trim().parse::<i32>().ok()) {
             unsafe { libc::kill(pid, libc::SIGTERM) };
         }
-        std::process::exit(0);
+        if !replace {
+            std::process::exit(0);
+        }
+        // Waits for the other one to end.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            if std::time::Instant::now() > until {
+                std::process::exit(1);
+            }
+            thread::sleep(std::time::Duration::from_millis(20));
+        }
     }
     let _ = file.set_len(0);
     let _ = (&file).write_all(std::process::id().to_string().as_bytes());

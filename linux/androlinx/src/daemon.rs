@@ -20,6 +20,7 @@ use crate::{
     audio::AudioIo,
     clipboard::Clipboard,
     net,
+    questions::{Next, Questions, Waiter},
     proto::{pairing_code, Call, Frame, Msg, MAX_CLIP, PROTO_VERSION},
     tls::Identity,
 };
@@ -37,7 +38,7 @@ pub enum Ev {
     ClipLocal(String),
     Ipc { cmd: Value, reply: oneshot::Sender<Value> },
     /// `ui` marks a subscriber that shows calls and pairing requests itself.
-    Subscribe { tx: mpsc::UnboundedSender<String>, ui: bool },
+    Subscribe { tx: mpsc::UnboundedSender<String>, ui: bool, panel: bool },
     Discovered { id: String, name: String, addr: String },
     Mic(Vec<u8>),
     ShouldDial { addr: String, reply: oneshot::Sender<Dial> },
@@ -138,12 +139,16 @@ pub struct Hub {
     discovered: BTreeMap<String, (String, String)>,
     calls: BTreeMap<String, (Vec<Call>, String, bool)>,
     clip: Option<Clipboard>,
+    /// Why the clipboard cannot be followed, when it cannot.
+    clip_problem: Option<String>,
     last_clip: Option<[u8; 32]>,
     /// What was copied here and on the paired devices, newest first. Kept in
     /// memory only: it is gone when the daemon stops.
     history: std::collections::VecDeque<Clip>,
     /// Text messages that arrived on a phone and were not dismissed here.
     inbox: Vec<Value>,
+    /// What arrived in the last minute: phone, sender and words, and when.
+    words: Vec<((String, String, String), u64)>,
     next_clip: u64,
     subs: Vec<mpsc::UnboundedSender<String>>,
     audio: Option<AudioSession>,
@@ -167,8 +172,15 @@ pub struct Hub {
     /// Subscribers that are windows showing calls; while one is open the
     /// popup is not started.
     ui_subs: Vec<mpsc::UnboundedSender<String>>,
-    /// Requests waiting for a phone's answer: what, phone, reply, asked at.
-    pending: Vec<(String, String, oneshot::Sender<Value>, Instant)>,
+    /// The phone panel among them: the popup makes way for it, since both
+    /// sit in the same corner and the panel shows the calls too.
+    panel_subs: Vec<mpsc::UnboundedSender<String>>,
+    /// Questions waiting for a phone's answer.
+    questions: Questions,
+    /// Text messages on their way, and those that could not be sent.
+    outbox: Vec<Out>,
+    /// What was typed to a person and not sent yet.
+    drafts: BTreeMap<String, String>,
     /// Tone chunks to send in place of microphone audio.
     dtmf: VecDeque<Vec<u8>>,
     /// When a call (phone, call id) was first seen connected, in Unix ms.
@@ -183,6 +195,7 @@ fn short(id: &str) -> &str {
 impl Hub {
     pub fn new(me: Arc<Identity>, opts: Options, tx: mpsc::Sender<Ev>) -> Self {
         let store = fs::read(opts.dir.join("peers.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let mut clip_problem = None;
         let clip = if opts.clipboard {
             let tx2 = tx.clone();
             match Clipboard::spawn(move |text| {
@@ -191,6 +204,7 @@ impl Hub {
                 Ok(c) => Some(c),
                 Err(e) => {
                     log::warn!("clipboard sync disabled: {e:#}");
+                    clip_problem = Some(e.to_string());
                     None
                 }
             }
@@ -209,9 +223,11 @@ impl Hub {
             discovered: BTreeMap::new(),
             calls: BTreeMap::new(),
             clip,
+            clip_problem,
             last_clip: None,
             history: Default::default(),
             inbox: Vec::new(),
+            words: Vec::new(),
             next_clip: 1,
             subs: Vec::new(),
             audio: None,
@@ -224,7 +240,10 @@ impl Hub {
             ui: None,
             needs_ui: false,
             ui_subs: Vec::new(),
-            pending: Vec::new(),
+            panel_subs: Vec::new(),
+            questions: Questions::default(),
+            outbox: Vec::new(),
+            drafts: BTreeMap::new(),
             dtmf: VecDeque::new(),
             since: HashMap::new(),
             tx,
@@ -306,42 +325,24 @@ impl Hub {
                 self.next_clip != before
             }
             Ev::Ipc { cmd, reply } if matches!(cmd["cmd"].as_str(), Some("contacts" | "call_log" | "sms_threads" | "sms_thread" | "sms_send")) => {
-                let what = cmd["cmd"].as_str().unwrap_or_default().to_string();
-                let fail = |m: &str| json!({"ok": false, "error": m});
-                let text = |k: &str| cmd[k].as_str().unwrap_or_default().to_string();
-                let sms = what.starts_with("sms_");
-                let phone = if sms {
-                    self.conns.values().find(|c| c.ready && c.caps.iter().any(|x| x == "sms")).map(|c| c.peer.clone())
-                } else {
-                    self.provider_for("query", cmd["peer"].as_str())
-                };
-                let msg = match what.as_str() {
-                    "sms_send" => Msg::SmsSend { to: text("to"), text: text("text") },
-                    "sms_thread" => Msg::Query { what: what.clone(), arg: Some(text("arg")) },
-                    _ => Msg::Query { what: what.clone(), arg: None },
-                };
-                match phone {
-                    Some(peer) if self.send_peer(&peer, msg) => {
-                        self.pending.push((what, peer, reply, Instant::now()));
-                    }
-                    _ => {
-                        let _ = reply.send(fail(if sms { "no connected phone shares its text messages" } else { "no phone is connected" }));
-                    }
-                }
-                false
+                self.ask(&cmd, Waiter::Client(reply))
             }
             Ev::Ipc { cmd, reply } => {
                 let (out, changed) = self.on_ipc(cmd);
                 let _ = reply.send(out);
                 changed
             }
-            Ev::Subscribe { tx, ui } => {
-                let _ = tx.send(self.snapshot().to_string());
+            Ev::Subscribe { tx, ui, panel } => {
                 if ui {
                     self.ui_subs.push(tx.clone());
                 }
+                if panel {
+                    self.panel_subs.retain(|s| !s.is_closed());
+                    self.panel_subs.push(tx.clone());
+                }
+                let _ = tx.send(self.snapshot().to_string());
                 self.subs.push(tx);
-                false
+                panel
             }
             Ev::Discovered { id, name, addr } => {
                 if let Some(p) = self.store.trusted.get_mut(&id) {
@@ -422,12 +423,14 @@ impl Hub {
                     }
                 }
                 // A phone that never answers must not leave a client waiting.
-                let (late, waiting): (Vec<_>, Vec<_>) =
-                    std::mem::take(&mut self.pending).into_iter().partition(|p| p.3.elapsed() > Duration::from_secs(if p.0 == "sms_send" { 70 } else { 10 }));
-                self.pending = waiting;
-                for (_, _, reply, _) in late {
-                    let _ = reply.send(json!({"ok": false, "error": "the phone did not answer"}));
+                for (waiter, next) in self.questions.late() {
+                    changed |= self.deliver(waiter, json!({"ok": false, "unsure": true, "error": "the phone did not answer"}));
+                    self.send_next(next);
                 }
+                // The panel was closed: the popup may come back.
+                let panels = self.panel_subs.len();
+                self.panel_subs.retain(|s| !s.is_closed());
+                changed |= self.panel_subs.len() != panels;
                 // The window that was showing a call may have been closed.
                 self.maybe_spawn_ui();
                 changed
@@ -469,6 +472,8 @@ impl Hub {
             if let Some(c) = self.conns.remove(&old) {
                 c.kill.notify_one();
             }
+            // What was asked on the old connection is not answered any more.
+            self.unanswered(&peer);
         }
         let trusted = self.store.trusted.contains_key(&peer);
         if !trusted && self.conns.values().filter(|c| !c.ready).count() >= 4 {
@@ -526,8 +531,7 @@ impl Hub {
                     self.audio = None;
                 }
             }
-            // Dropping the reply channels makes the waiting clients fail.
-            self.pending.retain(|p| p.1 != c.peer);
+            self.unanswered(&c.peer);
         }
         log::info!("disconnected: {}", short(&c.peer));
         true
@@ -658,22 +662,26 @@ impl Hub {
                 self.calls.insert(peer, (calls, audio, control));
                 true
             }
-            Frame::Json(Msg::Data { what, list, error }) => {
-                let (hit, rest): (Vec<_>, Vec<_>) =
-                    std::mem::take(&mut self.pending).into_iter().partition(|p| p.0 == what && p.1 == peer);
-                self.pending = rest;
-                let out = match error {
-                    Some(e) => json!({"ok": false, "error": e}),
+            Frame::Json(Msg::Data { what, list, error, arg, reference }) => {
+                let Some((waiter, next)) = self.questions.answered(&what, arg.as_deref(), &peer, reference) else { return false };
+                self.send_next(next);
+                self.deliver(waiter, match error {
+                    // The phone's network did not tell in time whether it went out.
+                    Some(e) => json!({"ok": false, "unsure": e == "the phone did not confirm sending", "error": e}),
                     None => json!({"ok": true, "list": list}),
-                };
-                for (_, _, reply, _) in hit {
-                    let _ = reply.send(out.clone());
-                }
-                false
+                })
             }
             Frame::Json(Msg::Sms { address, name, text, time }) => {
                 let via = self.conns.get(&conn).map(|c| c.name.clone()).unwrap_or_default();
-                self.inbox.push(json!({"id": self.next_clip, "peer": peer, "via": via, "address": address, "name": name, "text": text, "time": time}));
+                // `time` is by the phone's clock (or its network's), `at` by this one.
+                let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+                // How often these words came from there within a minute: the
+                // windows look for as many of them on the phone.
+                let words = (peer.clone(), address.clone(), text.split_whitespace().collect::<Vec<_>>().join(" "));
+                self.words.retain(|w| at.saturating_sub(w.1) < 60_000);
+                self.words.push((words.clone(), at));
+                let same = self.words.iter().filter(|w| w.0 == words).count();
+                self.inbox.push(json!({"id": self.next_clip, "peer": peer, "via": via, "address": address, "name": name, "text": text, "time": time, "at": at, "same": same}));
                 self.next_clip += 1;
                 if self.inbox.len() > 20 {
                     self.inbox.remove(0);
@@ -725,21 +733,23 @@ impl Hub {
         self.history.truncate(HISTORY);
     }
 
-    fn on_local_clip(&mut self, text: String) {
+    /// Sends a text copied here to the paired devices; returns to how many.
+    fn on_local_clip(&mut self, text: String) -> usize {
         if text.is_empty() || text.len() > MAX_CLIP {
-            return;
+            return 0;
         }
         let hash: [u8; 32] = Sha256::digest(text.as_bytes()).into();
         if self.last_clip == Some(hash) {
-            return;
+            return 0;
         }
         self.last_clip = Some(hash);
         self.remember(&text, "");
         let targets: Vec<u64> = self.conns.iter().filter(|(_, c)| c.ready && c.caps.iter().any(|x| x == "clipboard")).map(|(id, _)| *id).collect();
         log::debug!("local clipboard: {} bytes to {} peer(s)", text.len(), targets.len());
-        for conn in targets {
+        for &conn in &targets {
             self.send(conn, Msg::Clip { mime: "text/plain".into(), text: text.clone() });
         }
+        targets.len()
     }
 
     /// Resolves a full id, id prefix or device name to a connected peer.
@@ -756,7 +766,8 @@ impl Hub {
         let state = match action {
             "answer" | "reject" => Some("ringing"),
             "hangup" | "hold" | "unhold" | "merge" => None,
-            _ => return self.conns.values().find(|c| c.ready && c.caps.iter().any(|x| x == "telephony")).map(|c| c.peer.clone()),
+            // Always the same one, when several phones share their calls.
+            _ => return self.conns.values().filter(|c| c.ready && c.caps.iter().any(|x| x == "telephony")).map(|c| c.peer.clone()).min(),
         };
         self.calls
             .iter()
@@ -846,8 +857,14 @@ impl Hub {
                     return err("unknown action");
                 }
                 let number = s("number").map(str::to_string);
-                if action == "dial" && number.as_deref().is_none_or(str::is_empty) {
-                    return err("missing number");
+                if action == "dial" {
+                    // The phone leaves out what is no digit: "Info112", the
+                    // name some messages come from, would become a call to 112.
+                    match number.as_deref() {
+                        None | Some("") => return err("missing number"),
+                        Some(n) if n.chars().any(char::is_alphabetic) => return err("this is not a phone number"),
+                        _ => {}
+                    }
                 }
                 let Some(peer) = self.provider_for(action, s("peer")) else { return err("no connected phone for this") };
                 if matches!(action, "hold" | "unhold" | "merge") && !self.calls.get(&peer).is_some_and(|c| c.2) {
@@ -881,16 +898,29 @@ impl Hub {
                 let digits = s("digits").unwrap_or("").to_string();
                 // A phone with call control plays real key tones, which also
                 // work while the call audio is not on this computer.
-                let control = self.calls.iter().find(|(_, c)| c.2 && c.0.iter().any(|x| x.state == "active")).map(|(p, _)| p.clone());
-                if let Some(peer) = control {
+                let here = self.audio.as_ref().filter(|a| a.io.is_some() && !a.listen_only).map(|a| a.peer.as_str());
+                let is = |c: &[crate::proto::Call], state: &str| c.iter().any(|x| x.state == state);
+                let up: Vec<(&str, bool)> = self
+                    .calls
+                    .iter()
+                    .filter_map(|(p, c)| {
+                        if is(&c.0, "active") {
+                            return Some((p.as_str(), c.2));
+                        }
+                        // Some menus play before the call counts as answered;
+                        // the phone has no key tones then, the sound has.
+                        (here == Some(p.as_str()) && is(&c.0, "dialing")).then_some((p.as_str(), false))
+                    })
+                    .collect();
+                let Some((peer, control)) = tone_target(&up, here, s("peer")) else {
+                    return err("key tones need the call audio on this computer");
+                };
+                if control {
+                    let peer = peer.to_string();
                     for key in digits.chars().filter(|k| "0123456789*#".contains(*k)) {
                         self.send_peer(&peer, Msg::Call { action: "dtmf".into(), number: None, id: None, key: Some(key.to_string()) });
                     }
                     return ok(false);
-                }
-                let on_here = self.audio.as_ref().is_some_and(|a| a.io.is_some() && !a.listen_only);
-                if !on_here {
-                    return err("key tones need the call audio on this computer");
                 }
                 for key in digits.chars() {
                     if let Some(chunks) = crate::audio::dtmf(key) {
@@ -911,9 +941,15 @@ impl Hub {
                 ok(true)
             }
             "clip" => {
-                let Some(text) = s("text") else { return err("missing text") };
-                self.on_local_clip(text.to_string());
-                ok(true)
+                let Some(text) = s("text").filter(|t| !t.is_empty()) else { return err("missing text") };
+                if text.len() > MAX_CLIP {
+                    return err("the text is too long, 1 MiB is the most");
+                }
+                // Sent on purpose: also when it is the same text as last time,
+                // which a device that was away then has not got.
+                self.last_clip = None;
+                let sent = self.on_local_clip(text.to_string());
+                (json!({"ok": true, "sent": sent}), true)
             }
             "history" => {
                 let list: Vec<Value> = self.history.iter().map(|c| json!({"id": c.id, "time": c.time, "from": c.from, "text": c.text})).collect();
@@ -927,8 +963,8 @@ impl Hub {
                     clip.set(text.clone());
                 }
                 self.last_clip = None;
-                self.on_local_clip(text);
-                ok(true)
+                let sent = self.on_local_clip(text);
+                (json!({"ok": true, "sent": sent}), true)
             }
             // Takes an arrived text message off the screen: one by `id`, or all.
             "sms_dismiss" => {
@@ -939,12 +975,133 @@ impl Hub {
                 }
                 ok(true)
             }
+            // Sends a text message and keeps an eye on it: the state tells how
+            // it is going, whichever window is open then.
+            "sms_reply" => {
+                let (Some(who), Some(to), Some(text)) = (s("who"), s("to"), s("text")) else { return err("missing who, to or text") };
+                if self.outbox.iter().any(|o| o.who == who && o.error.is_none()) {
+                    return (json!({"ok": false, "busy": true, "error": "the message before is still being sent"}), false);
+                }
+                self.outbox.retain(|o| o.who != who);
+                let id = self.next_clip;
+                self.next_clip += 1;
+                let answers = cmd["answers"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
+                self.outbox.push(Out { id, who: who.into(), to: to.into(), name: s("name").unwrap_or(to).into(), text: text.into(), peer: s("peer").map(str::to_string), error: None, unsure: false, seen: false, answers });
+                self.drafts.insert(who.to_string(), text.to_string());
+                self.ask(&json!({"cmd": "sms_send", "to": to, "text": text, "peer": cmd["peer"]}), Waiter::Outbox(id));
+                ok(true)
+            }
+            // A message that could not be sent is put away, with what was typed.
+            "sms_drop" => {
+                let who = s("who").unwrap_or("");
+                // Something else that is being typed to them, perhaps in the
+                // other window, stays, unless `draft` says that it goes too.
+                let draft = self.drafts.get(who).cloned();
+                let failed = self.outbox.iter().any(|o| o.who == who && o.error.is_some() && Some(&o.text) == draft.as_ref());
+                self.outbox.retain(|o| o.who != who || o.error.is_none());
+                if (failed || cmd["draft"] == true) && !self.outbox.iter().any(|o| o.who == who) {
+                    self.drafts.remove(who);
+                }
+                ok(true)
+            }
+            // The failure was shown in the conversation: no popup is needed.
+            "sms_seen" => {
+                let mut changed = false;
+                for o in self.outbox.iter_mut().filter(|o| Some(o.who.as_str()) == s("who") && o.error.is_some()) {
+                    changed |= !std::mem::replace(&mut o.seen, true);
+                }
+                ok(changed)
+            }
+            // Something is being typed: kept for when the window is closed.
+            "draft" => {
+                let Some(who) = s("who") else { return err("missing who") };
+                match s("text").filter(|t| !t.is_empty()) {
+                    Some(t) => self.drafts.insert(who.to_string(), t.to_string()),
+                    None => self.drafts.remove(who),
+                };
+                // Another window may show the same conversation.
+                ok(true)
+            }
             "history_clear" => {
                 self.history.clear();
                 ok(true)
             }
             _ => err("unknown command"),
         }
+    }
+
+    /// Asks a phone something; the waiter gets the answer, or why there is
+    /// none. Returns whether that changed the state.
+    fn ask(&mut self, cmd: &Value, waiter: Waiter) -> bool {
+        let what = cmd["cmd"].as_str().unwrap_or_default().to_string();
+        let text = |k: &str| cmd[k].as_str().unwrap_or_default().to_string();
+        let sms = what.starts_with("sms_");
+        let phone = if sms {
+            // The phone that was asked for: a message is answered from the
+            // number it came to. Else always the same one, when several do.
+            let shares = self.conns.values().filter(|c| c.ready && c.caps.iter().any(|x| x == "sms"));
+            shares.filter(|c| cmd["peer"].as_str().is_none_or(|p| p == c.peer)).map(|c| c.peer.clone()).min()
+        } else {
+            self.provider_for("query", cmd["peer"].as_str())
+        };
+        let refused = if what == "sms_send" && text("to").chars().any(char::is_alphabetic) {
+            // Android keeps only the digits of an address: an answer to the
+            // sender "Info112" would go to 112.
+            Some("this sender has no number to answer to")
+        } else if phone.is_none() {
+            Some(if sms { "no connected phone shares its text messages" } else { "no phone is connected" })
+        } else {
+            None
+        };
+        let (Some(peer), None) = (phone, refused) else {
+            return self.deliver(waiter, json!({"ok": false, "error": refused}));
+        };
+        let numbered = self.by_peer.get(&peer).and_then(|c| self.conns.get(c)).is_some_and(|c| c.caps.iter().any(|x| x == "ref"));
+        let (reference, now) = self.questions.add(&what, cmd["arg"].as_str(), &peer, numbered, waiter, |n| match what.as_str() {
+            "sms_send" => Msg::SmsSend { to: text("to"), text: text("text"), reference: Some(n) },
+            "sms_thread" => Msg::Query { what: what.clone(), arg: Some(text("arg")), reference: Some(n) },
+            _ => Msg::Query { what: what.clone(), arg: None, reference: Some(n) },
+        });
+        if now.is_some_and(|m| !self.send_peer(&peer, m)) {
+            if let Some(w) = self.questions.give_up(reference) {
+                return self.deliver(w, json!({"ok": false, "error": "the phone is not connected"}));
+            }
+        }
+        false
+    }
+
+    /// The connection to a phone ended, and with it all open questions.
+    fn unanswered(&mut self, peer: &str) {
+        for (w, sent) in self.questions.gone(peer) {
+            self.deliver(w, json!({"ok": false, "unsure": sent, "error": "the connection to the phone was lost"}));
+        }
+    }
+
+    fn send_next(&mut self, next: Next) {
+        if let Some((peer, msg)) = next {
+            self.send_peer(&peer, msg);
+        }
+    }
+
+    /// Hands an answer to whoever waits for it; whether that changed the state.
+    fn deliver(&mut self, waiter: Waiter, answer: Value) -> bool {
+        let id = match waiter {
+            Waiter::Client(reply) => {
+                let _ = reply.send(answer);
+                return false;
+            }
+            Waiter::Outbox(id) => id,
+        };
+        let Some(at) = self.outbox.iter().position(|o| o.id == id) else { return false };
+        if answer["ok"] == true {
+            let out = self.outbox.remove(at);
+            self.inbox.retain(|m| m["id"].as_u64().is_none_or(|id| !out.answers.contains(&id)));
+            self.drafts.remove(&out.who);
+        } else {
+            self.outbox[at].error = Some(answer["error"].as_str().unwrap_or("failed").to_string());
+            self.outbox[at].unsure = answer["unsure"] == true;
+        }
+        true
     }
 
     fn audio_request(&mut self, peer: &str) {
@@ -1016,16 +1173,26 @@ impl Hub {
             "peer": a.peer, "on": a.io.is_some(), "muted": self.muted, "reason": a.reason,
             "rx_frames": a.rx_frames, "tx_frames": a.tx_frames, "listen_only": a.listen_only,
             "volume": self.store.volume.unwrap_or(1.0),
+            // The phone is away in the middle of the call: until when it is
+            // waited for (Unix time in milliseconds).
+            "waiting_until": self.audio_lost.as_ref().filter(|(p, _)| *p == a.peer).map(|(_, t)| {
+                let left = AUDIO_GRACE.saturating_sub(t.elapsed());
+                (std::time::SystemTime::now() + left).duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64
+            }),
         }));
         json!({
             "ev": "state",
             "me": {"id": self.my_id, "name": self.opts.name, "port": self.opts.port},
             // False when the desktop does not let a background program follow
-            // the clipboard (GNOME, X11 sessions) or it was switched off.
+            // the clipboard (GNOME without Xwayland) or it was switched off.
             "clipboard_sync": self.clip.is_some(),
+            "clipboard_problem": self.clip_problem,
+            "panel": self.panel_subs.iter().any(|s| !s.is_closed()),
             "peers": peers, "pairing": pairing, "discovered": discovered, "calls": calls, "audio": audio,
             "clips": clips,
             "messages": self.inbox,
+            "outbox": self.outbox.iter().map(|o| json!({"who": o.who, "to": o.to, "name": o.name, "text": o.text, "peer": o.peer, "error": o.error, "unsure": o.unsure, "seen": o.seen})).collect::<Vec<_>>(),
+            "drafts": self.drafts,
             "sms": self.conns.values().any(|c| c.ready && c.caps.iter().any(|x| x == "sms")),
         })
     }
@@ -1044,6 +1211,7 @@ impl Hub {
         self.subs.retain(|s| s.send(line.clone()).is_ok());
 
         self.needs_ui = !self.inbox.is_empty()
+            || self.outbox.iter().any(|o| o.error.is_some() && !o.seen)
             || snap["calls"].as_array().is_some_and(|a| a.iter().any(|c| c["hidden"] != true && (c["state"] == "ringing" || c["mine"] == true)))
             || snap["pairing"].as_array().is_some_and(|a| a.iter().any(|p| p["accepted"] == false));
         self.maybe_spawn_ui();
@@ -1057,6 +1225,40 @@ impl Hub {
             self.ui = spawn_ui();
         }
     }
+}
+
+/// A text message written here that is on its way, or could not be sent. The
+/// windows only show these: a reply outlives the window it was typed in.
+struct Out {
+    id: u64,
+    /// The person, as the windows tell them apart.
+    who: String,
+    to: String,
+    name: String,
+    text: String,
+    /// The phone to send it with, if that was said: also when it is tried again.
+    peer: Option<String>,
+    error: Option<String>,
+    /// The phone did not say how it went: it may have been sent.
+    unsure: bool,
+    /// The failure was shown in the open conversation.
+    seen: bool,
+    /// The messages it answers, by id: read when it is sent. One that arrives
+    /// in the meantime is not among them.
+    answers: Vec<u64>,
+}
+
+/// Which phone's call gets key tones, and whether that phone plays them itself
+/// (`true`) or they go into the sound sent from here. `up`: the phones with a
+/// call up, and whether they have call control; `here`: the one that is talked
+/// on here; `wanted`: the one that was asked for, or else the likeliest.
+fn tone_target<'a>(up: &[(&'a str, bool)], here: Option<&str>, wanted: Option<&str>) -> Option<(&'a str, bool)> {
+    let can = |p: &&(&str, bool)| p.1 || here == Some(p.0);
+    match wanted {
+        Some(w) => up.iter().filter(can).find(|p| p.0 == w),
+        None => up.iter().filter(can).find(|p| here == Some(p.0)).or_else(|| up.iter().find(can)),
+    }
+    .copied()
 }
 
 fn spawn_ui() -> Option<Child> {
@@ -1076,5 +1278,23 @@ pub async fn ticker(tx: mpsc::Sender<Ev>) -> Result<()> {
     loop {
         t.tick().await;
         tx.send(Ev::Tick).await?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tones_go_where_they_belong() {
+        // Phone "a" can play tones; the call on "b" is talked on here.
+        let up = [("a", true), ("b", false)];
+        assert_eq!(tone_target(&up, Some("b"), Some("b")), Some(("b", false)));
+        assert_eq!(tone_target(&up, Some("b"), Some("a")), Some(("a", true)));
+        assert_eq!(tone_target(&up, Some("b"), None), Some(("b", false)));
+        assert_eq!(tone_target(&up, None, None), Some(("a", true)));
+        // "b" cannot take any while its sound is on the phone.
+        assert_eq!(tone_target(&up, None, Some("b")), None);
+        assert_eq!(tone_target(&[], None, None), None);
     }
 }

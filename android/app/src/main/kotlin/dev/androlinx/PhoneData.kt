@@ -12,7 +12,7 @@ import kotlin.concurrent.thread
 object PhoneData {
     private const val LOG_LIMIT = 200
 
-    fun answer(e: Engine, conn: PeerConn, what: String) {
+    fun answer(e: Engine, conn: PeerConn, what: String, ref: Long) {
         // Off the connection's reader thread: a large address book takes a while.
         thread(name = "query-$what") {
             val reply = try {
@@ -26,7 +26,7 @@ object PhoneData {
                 Log.w(TAG, "query $what failed: $ex")
                 msg("data", "what" to what, "error" to (ex.message ?: "failed on the phone"))
             }
-            conn.send(reply)
+            conn.send(reply.withRef(ref))
         }
     }
 

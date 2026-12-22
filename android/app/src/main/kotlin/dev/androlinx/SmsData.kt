@@ -35,7 +35,7 @@ object SmsData {
     /** This phone serves its messages now. */
     fun enabled(e: Engine) = e.provider.enabled && wanted(e) && e.hasPermission(Manifest.permission.READ_SMS)
 
-    fun answer(e: Engine, conn: PeerConn, what: String, arg: String) {
+    fun answer(e: Engine, conn: PeerConn, what: String, arg: String, ref: Long) {
         thread(name = "query-$what") {
             val reply = try {
                 when {
@@ -48,7 +48,7 @@ object SmsData {
                 Log.w(TAG, "query $what failed: $ex")
                 msg("data", "what" to what, "error" to (ex.message ?: "failed on the phone"))
             }
-            conn.send(reply)
+            conn.send(reply.withRef(ref))
         }
     }
 
@@ -96,18 +96,29 @@ object SmsData {
         return JSONArray(rows.reversed())
     }
 
+    /** The network did not tell in time whether a message went out. The other side knows this text. */
+    const val UNCONFIRMED = "the phone did not confirm sending"
+
     private val next = AtomicInteger(1)
 
+    /**
+     * Whether a message can go to this address. Senders can be names; Android
+     * keeps only the digits of an address, and an answer to "Info112" would go
+     * to 112.
+     */
+    fun canAnswer(address: String): Boolean = address.none { it.isLetter() }
+
     /** Sends a text message from this phone and reports to the asking device how it went. */
-    fun send(e: Engine, conn: PeerConn, to: String, text: String) {
+    fun send(e: Engine, conn: PeerConn, to: String, text: String, ref: Long) {
         fun reply(error: String?) {
-            conn.send(if (error == null) msg("data", "what" to "sms_send", "list" to JSONArray()) else msg("data", "what" to "sms_send", "error" to error))
+            conn.send((if (error == null) msg("data", "what" to "sms_send", "list" to JSONArray()) else msg("data", "what" to "sms_send", "error" to error)).withRef(ref))
         }
         val number = to.trim()
         when {
             !e.provider.enabled || !wanted(e) -> return reply("this phone does not share its messages")
             !e.hasPermission(Manifest.permission.SEND_SMS) -> return reply("the SMS permission is not granted on the phone")
             number.isEmpty() || text.isBlank() -> return reply("nothing to send")
+            !canAnswer(number) -> return reply("this sender has no number to answer to")
         }
         try {
             val sms = e.ctx.getSystemService(SmsManager::class.java)
@@ -146,7 +157,7 @@ object SmsData {
                 if (!done) {
                     done = true
                     runCatching { e.ctx.unregisterReceiver(receiver) }
-                    reply("the phone did not confirm sending")
+                    reply(UNCONFIRMED)
                 }
             }, 60_000)
         } catch (ex: Exception) {
@@ -173,6 +184,8 @@ class SmsReceiver : BroadcastReceiver() {
         if (parts.isEmpty()) return
         val address = parts[0].displayOriginatingAddress.orEmpty()
         val text = parts.joinToString("") { it.displayMessageBody.orEmpty() }
-        SmsData.onReceived(App.engine, address, text, parts[0].timestampMillis.takeIf { it > 0 } ?: System.currentTimeMillis())
+        // By this phone's own clock, as the messaging app stores it: the time of
+        // the network can be another one, and a message can be on its way for hours.
+        SmsData.onReceived(App.engine, address, text, System.currentTimeMillis())
     }
 }

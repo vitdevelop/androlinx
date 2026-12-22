@@ -39,12 +39,40 @@ jobs:
       - uses: actions/checkout@v7
       - name: Libraries to build against
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libgtk-3-dev libgtk-layer-shell-dev
+      # Makes the .deb, .rpm and Arch packages. For a newer one, take the
+      # checksum from checksums.txt of its release.
+      - name: nfpm
+        env:
+          VERSION: 2.49.2
+          SHA256: e0bdebb4da741c4aa36a807543769fef350f0c9c444e4838b57477162af75456
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/nfpm.deb" "https://github.com/goreleaser/nfpm/releases/download/v$VERSION/nfpm_${VERSION}_amd64.deb"
+          echo "$SHA256  $RUNNER_TEMP/nfpm.deb" | sha256sum -c -
+          sudo dpkg -i "$RUNNER_TEMP/nfpm.deb"
       - name: Build and package
         run: scripts/package.sh --linux-only
       - uses: actions/upload-artifact@v7
         with:
           name: linux
-          path: dist/*.tar.gz
+          path: |
+            dist/*.tar.gz
+            dist/*.deb
+            dist/*.rpm
+            dist/*.pkg.tar.zst
+
+  # Nothing is published that cannot be installed. If a distribution's server
+  # is down, run this job again.
+  try-packages:
+    needs: linux
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: linux
+          path: dist
+      - name: Install, start and remove the packages on each distribution
+        run: scripts/test-packages.sh
 
   android:
     needs: version
@@ -79,7 +107,7 @@ jobs:
             dist/*.tar.gz
 
   release:
-    needs: [linux, android]
+    needs: [linux, try-packages, android]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     steps:

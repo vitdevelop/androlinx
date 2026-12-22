@@ -103,10 +103,18 @@ pub enum Msg {
         what: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         arg: Option<String>,
+        /// Repeated in the answer, which tells several questions apart.
+        #[serde(default, rename = "ref", skip_serializing_if = "Option::is_none")]
+        reference: Option<u64>,
     },
     /// Client asks a phone to send a text message; answered with `data`
     /// named `sms_send`.
-    SmsSend { to: String, text: String },
+    SmsSend {
+        to: String,
+        text: String,
+        #[serde(default, rename = "ref", skip_serializing_if = "Option::is_none")]
+        reference: Option<u64>,
+    },
     /// A text message arrived on the phone.
     Sms {
         address: String,
@@ -123,6 +131,12 @@ pub enum Msg {
         list: Vec<serde_json::Value>,
         #[serde(default)]
         error: Option<String>,
+        /// The conversation this is, for `sms_thread`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        arg: Option<String>,
+        /// The `ref` of the question; missing from a phone with an older app.
+        #[serde(default, rename = "ref", skip_serializing_if = "Option::is_none")]
+        reference: Option<u64>,
     },
     Ping,
     Pong,

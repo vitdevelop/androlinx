@@ -45,7 +45,7 @@ class SyncService : Service() {
         }.getOrNull()
         // The Wi-Fi lock alone is not enough: seconds after the screen goes
         // off the phone suspends and stops answering on the network at all
-        // (seen on a Pixel 9 Pro). Keeping the processor awake is what keeps
+        // (seen on a real phone). Keeping the processor awake is what keeps
         // the connections to the paired devices alive.
         cpu = runCatching {
             getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "androlinx:reachable").apply {

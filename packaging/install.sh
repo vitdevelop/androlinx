@@ -3,7 +3,7 @@
 # Nothing is built and no toolchain is needed.
 #
 #   ./install.sh              into ~/.local
-#   PREFIX=/usr/local sudo ./install.sh
+#   sudo PREFIX=/usr/local ./install.sh   for everyone on this computer
 #   ./install.sh --autostart  also start the tray with the desktop session
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
@@ -12,7 +12,7 @@ autostart=no
 for a in "$@"; do
     case "$a" in
         --autostart) autostart=yes ;;
-        -h|--help) sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "unknown option: $a" >&2; exit 2 ;;
     esac
 done

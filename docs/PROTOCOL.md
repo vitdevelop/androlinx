@@ -50,15 +50,21 @@ peers can talk to older ones.
 | `audio_state` | `on`, `reason`, `mode` (`full`/`listen`) | The phone's answer; `reason` explains a refusal or a stop. |
 | `query` | `what` (`contacts`, `call_log`) | Ask a phone for its contacts or its recent calls. |
 | `data` | `what`, `list` or `error` | The answer. Contacts: `{name, starred, numbers: [{n, type}]}`. Calls, newest first, at most 200: `{number, name, type, time, duration}` with `type` one of `in`, `out`, `missed`, `rejected`, `blocked`, `voicemail`, `other`, `time` in ms since the epoch and `duration` in seconds. |
-| `query` | `what` (`sms_threads`), or `what` (`sms_thread`) and `arg` (a thread id) | Ask a phone with the `sms` capability for its text message conversations, or for one of them. |
+| `query` | `what` (`sms_threads`), or `what` (`sms_thread`) and `arg` (a thread id), `ref` | Ask a phone with the `sms` capability for its text message conversations, or for one of them. |
 | `data` | `what`, `list` or `error` | Conversations, newest first, at most 100: `{thread, address, name, text, time, out, unread}` (the last message, and how many are unread). One conversation, oldest first, the latest 200 messages: `{text, time, out, failed}`. |
-| `sms_send` | `to`, `text` | Ask the phone to send a text message. Answered with `data` named `sms_send`: an empty `list` once the phone has sent it, or `error`. |
-| `sms` | `address`, `name`, `text`, `time` | A text message arrived on the phone. Sent to devices with the `sms_client` capability. |
+| `sms_send` | `to`, `text`, `ref` | Ask the phone to send a text message. Answered with `data` named `sms_send`: an empty `list` once the phone has sent it, or `error`. |
+| `sms` | `address`, `name`, `text`, `time` | A text message arrived on the phone, at `time` by the phone's clock. Sent to devices with the `sms_client` capability. |
 | `ping`, `pong` | | Sent every 8 s; 30 s of silence closes the connection. |
+
+`ref` is a number the asking side chooses for a `query` or an `sms_send`. A
+device with the `ref` capability repeats it in its `data`, so that several
+questions at once get their own answers. A device without it answers in any
+order: ask it one question of a kind at a time.
 
 Capabilities (`caps`): `clipboard`, `telephony` (shares its own calls),
 `telephony_client` (wants `calls` updates), `audio` (can carry call audio),
-`sms` (shares its own text messages), `sms_client` (wants `sms` notices).
+`sms` (shares its own text messages), `sms_client` (wants `sms` notices), `ref`
+(repeats the `ref` of a question in its answer).
 
 ## Pairing code
 

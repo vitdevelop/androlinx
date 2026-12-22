@@ -227,7 +227,7 @@ impl ksni::Tray for Tray {
             );
         }
         items.push(StandardItem {
-            label: "Keypad, contacts, recent calls".into(),
+            label: "Open the phone panel".into(),
             icon_name: "call-start".into(),
             activate: Box::new(|t: &mut Self| t.open_panel()),
             ..Default::default()

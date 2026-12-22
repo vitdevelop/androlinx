@@ -40,8 +40,7 @@ class Messages(private val e: Engine) {
             cb("No paired phone is connected")
             return
         }
-        e.client.expect("sms_send") { list, error -> cb(if (list != null) null else error ?: "failed") }
-        e.send(peer, msg("sms_send", "to" to to, "text" to text))
+        e.client.ask(peer, "sms_send", msg("sms_send", "to" to to, "text" to text), 70_000) { list, error -> cb(if (list != null) null else error ?: "failed") }
     }
 
     fun onIncoming(conn: PeerConn, m: JSONObject) {
@@ -72,14 +71,19 @@ class Messages(private val e: Engine) {
             .setShowWhen(true)
             .setAutoCancel(true)
             .setContentIntent(open)
-            .addAction(
-                Notification.Action.Builder(null, "Reply", reply)
-                    .addRemoteInput(RemoteInput.Builder("text").setLabel("Reply").build()).build()
-            )
+            .apply {
+                if (SmsData.canAnswer(address)) addAction(
+                    Notification.Action.Builder(null, "Reply", reply)
+                        .addRemoteInput(RemoteInput.Builder("text").setLabel("Reply").build()).build()
+                )
+            }
             .build()
         runCatching { nm.notify(id(address), n) }
         e.changed()
     }
+
+    /** What to say about a message that failed with [error]: when the phone did not answer, it may have gone out. */
+    fun notSent(error: String) = if (error == CallClient.LOST || error == CallClient.SILENT || error == SmsData.UNCONFIRMED) "Perhaps not sent" else "Not sent"
 
     /** The reply typed into the notification. */
     fun reply(to: String, text: String) {
@@ -88,7 +92,7 @@ class Messages(private val e: Engine) {
                 nm.cancel(id(to))
             } else {
                 val n = Notification.Builder(e.ctx, CHANNEL).setSmallIcon(R.drawable.ic_message)
-                    .setContentTitle("Message not sent").setContentText(error).setAutoCancel(true).build()
+                    .setContentTitle(notSent(error)).setContentText(error).setAutoCancel(true).build()
                 runCatching { nm.notify(id(to), n) }
             }
         }

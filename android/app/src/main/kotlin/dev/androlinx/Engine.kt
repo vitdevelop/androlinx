@@ -322,12 +322,12 @@ class Engine(val ctx: Context) {
         }
         Log.i(TAG, "disconnected: ${conn.peer.take(8)}")
         provider.onPeerGone(conn.peer)
-        client.onPeerGone(conn.peer)
+        client.onPeerGone(conn)
         changed()
     }
 
     private fun caps(): JSONArray {
-        val a = JSONArray(listOf("clipboard", "telephony_client", "audio", "sms_client"))
+        val a = JSONArray(listOf("clipboard", "telephony_client", "audio", "sms_client", "ref"))
         if (provider.enabled) a.put("telephony")
         if (SmsData.enabled(this)) a.put("sms")
         return a
@@ -423,12 +423,12 @@ class Engine(val ctx: Context) {
         when (m.optString("t")) {
             "clip" -> if (m.optString("mime") == "text/plain") clip.onRemote(m.optString("text"), conn.name)
             "calls" -> client.onCalls(conn.peer, conn.name, m.optJSONArray("calls") ?: JSONArray(), m.optString("audio", "none"), m.optBoolean("control"))
-            "data" -> client.onData(m.optString("what"), m.optJSONArray("list")?.takeIf { !m.has("error") }, m.optString("error").ifEmpty { null })
+            "data" -> client.onData(m.optString("what"), m.optString("arg"), conn.peer, m.optLong("ref"), m.optJSONArray("list")?.takeIf { !m.has("error") }, m.optString("error").ifEmpty { null })
             "query" -> when (val what = m.optString("what")) {
-                "sms_threads", "sms_thread" -> SmsData.answer(this, conn, what, m.optString("arg"))
-                else -> PhoneData.answer(this, conn, what)
+                "sms_threads", "sms_thread" -> SmsData.answer(this, conn, what, m.optString("arg"), m.optLong("ref"))
+                else -> PhoneData.answer(this, conn, what, m.optLong("ref"))
             }
-            "sms_send" -> SmsData.send(this, conn, m.optString("to"), m.optString("text"))
+            "sms_send" -> SmsData.send(this, conn, m.optString("to"), m.optString("text"), m.optLong("ref"))
             "sms" -> messages.onIncoming(conn, m)
             "call" -> provider.onAction(m.optString("action"), m.optString("number"), m.optString("id").ifEmpty { null }, m.optString("key").ifEmpty { null })
             "audio" -> provider.onAudioRequest(conn.peer, m.optBoolean("on"), m.optBoolean("resume"))

@@ -52,6 +52,27 @@ clear_calls() {
     done
 }
 
+# Answers the ringing call. The emulator's simulated modem now and then reports
+# a call as missed at the moment it is answered, also without this app (11 of
+# 65 calls answered with the call key): such a call is placed again, twice at
+# most, so that a real fault still shows.
+answer_call() { # number, command that answers (default: linux answer)
+    local try number=$1
+    shift
+    [ $# -gt 0 ] || set -- linux answer
+    for try in 1 2 3; do
+        "$@"
+        sleep 2
+        [ "$(st "len(d['calls'])")" = 0 ] || return 0
+        [ "$try" = 3 ] && return 0
+        echo "        the emulator dropped the call as it was answered; ringing again"
+        adb -s "$PHONE" emu gsm cancel "$number" >/dev/null 2>&1
+        sleep 1
+        adb -s "$PHONE" emu gsm call "$number" >/dev/null
+        lwait "any(c['state']=='ringing' for c in d['calls'])"
+    done
+}
+
 cleanup() {
     clear_calls
     linux forget e2e-phone >/dev/null 2>&1
@@ -111,7 +132,7 @@ ctl "$PHONE" --es cmd provider --ez on true
 clear_calls
 adb -s "$PHONE" emu gsm call 5550100 >/dev/null
 expect "incoming call is announced with its number" lwait "any(c['state']=='ringing' and c['number']=='5550100' for c in d['calls'])"
-linux answer
+answer_call 5550100
 expect "answer from linux" lwait "any(c['state']=='active' for c in d['calls'])"
 if [ "$cap" != none ]; then
     expect "call audio starts" lwait "bool(d['audio'] and d['audio']['on'])"
@@ -182,14 +203,15 @@ if [ -n "$TABLET" ]; then
     linux pair e2e-tablet
     ctl "$TABLET" --es cmd pair --es id e2e-linux --ez accept true
     ctl "$TABLET" --es cmd connect --es addr "10.0.2.2:$((PORT + 1))"
-    sleep 4
+    await "$TABLET" "any(p['name']=='e2e-phone' for p in d['pairing'])"
+    await "$PHONE" "any(p['name']=='e2e-tablet' for p in d['pairing'])"
     ctl "$TABLET" --es cmd pair --es id e2e-phone --ez accept true
     ctl "$PHONE" --es cmd pair --es id e2e-tablet --ez accept true
     expect "tablet paired with phone and linux" await "$TABLET" "sum(p['connected'] for p in d['peers'])>=2"
     clear_calls
     adb -s "$PHONE" emu gsm call 5550100 >/dev/null
     expect "tablet sees the phone ringing" await "$TABLET" "any(c['state']=='ringing' for c in d['client']['calls'])"
-    ctl "$TABLET" --es cmd call --es action answer --ez audio false
+    answer_call 5550100 ctl "$TABLET" --es cmd call --es action answer --ez audio false
     expect "tablet answers the call" await "$TABLET" "any(c['state']=='active' for c in d['client']['calls'])"
     sleep 2
     ctl "$TABLET" --es cmd call --es action hold

@@ -54,7 +54,7 @@ async fn client(stream: UnixStream, hub: mpsc::Sender<Ev>) {
                 };
                 if cmd["cmd"] == "subscribe" {
                     if let Some(tx) = sub_tx.take() {
-                        if hub.send(Ev::Subscribe { tx, ui: cmd["ui"] == true }).await.is_err() {
+                        if hub.send(Ev::Subscribe { tx, ui: cmd["ui"] == true, panel: cmd["panel"] == true }).await.is_err() {
                             break;
                         }
                     }

@@ -2,9 +2,10 @@
 #   install -Dm644 contrib/androlinx.service ~/.config/systemd/user/androlinx.service
 #   systemctl --user enable --now androlinx
 #
-# The daemon needs WAYLAND_DISPLAY (clipboard, popup) and XDG_RUNTIME_DIR.
+# The daemon needs WAYLAND_DISPLAY (clipboard, popup) and XDG_RUNTIME_DIR; on
+# GNOME and in X11 sessions the clipboard needs DISPLAY and XAUTHORITY.
 # If your compositor does not export them to systemd, add to its startup:
-#   systemctl --user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP
+#   systemctl --user import-environment WAYLAND_DISPLAY DISPLAY XAUTHORITY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE
 [Unit]
 Description=AndroLinx: clipboard and phone call sync with Android
 After=graphical-session.target pipewire.service

@@ -173,7 +173,8 @@ class PhoneActivity : Activity() {
     private fun call(text: String) {
         // A name calls the first contact it matches.
         val number = if (text.any { it.isLetter() }) contacts.shown.firstOrNull()?.number.orEmpty() else text
-        val n = number.filter { it.isDigit() || it in "+*#" }
+        // An extension ("5550101,12") is not part of the number to call.
+        val n = number.substringBefore(',').substringBefore(';').filter { it.isDigit() || it in "+*#" }
         if (n.isEmpty()) return
         if (!e.hasPermission(Manifest.permission.RECORD_AUDIO)) requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 2)
         if (e.client.dial(n)) {

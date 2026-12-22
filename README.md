@@ -1,23 +1,12 @@
 # AndroLinx
 
-Phone calls and the clipboard, shared between a Linux desktop (Wayland) and
-your Android devices over Wi-Fi, in the spirit of what macOS does with an
-iPhone.
+Answer your phone from your Linux computer. Copy something on one device and
+paste it on another. Read and reply to text messages without reaching for
+the phone.
 
-- Text copied on one device is on the clipboard of the others, with a
-  history of what was copied.
-- Text messages (SMS) of the phone can be read and answered on the computer
-  and on the tablet, and a new one shows up there when it arrives.
-- A call to the phone rings on the computer and on the tablet. Answer it,
-  decline it, or place a new one from there, with the phone's contacts and
-  recent calls at hand.
-- Talk on the computer's or the tablet's microphone and speakers while the
-  phone lies anywhere on the same network. Hold, swap and merge calls.
-- No account, no server, no Bluetooth: the devices talk to each other
-  directly, encrypted, on your own network.
-
-Every device is a peer. A tablet runs the same app as the phone and behaves
-like the Linux desktop: it receives the clipboard and uses the phone's line.
+If you've seen a Mac pick up an iPhone's call, this is the same idea for
+Linux and Android. It works over your own Wi-Fi. You don't need an account,
+a cloud service or Bluetooth.
 
 <p>
   <img src="docs/screenshots/android-home.png" width="230" alt="Phone: home screen with paired devices">
@@ -25,312 +14,407 @@ like the Linux desktop: it receives the clipboard and uses the phone's line.
   <img src="docs/screenshots/linux-incoming.png" width="300" alt="Linux: incoming call popup">
 </p>
 
-The pictures in this document were taken on Android emulators with made-up
-names and numbers.
+**What you can do with it**
+
+- **Calls.** When the phone rings, your computer and tablet ring too. Pick
+  up wherever you are and talk through that device's microphone and speakers.
+  You can also dial, put a call on hold, and join two calls together.
+- **Clipboard.** Text you copy on one device can be pasted on the others.
+  There's a history, in case you need something from ten minutes ago.
+- **Text messages.** Read and answer the phone's SMS from the computer or
+  the tablet.
+
+An Android tablet uses the same app as the phone. It gets the same clipboard,
+calls and messages as the computer does.
+
+The names and numbers in the pictures are made up.
 
 ## Contents
 
-- [Requirements](#requirements)
+- [How it fits together](#how-it-fits-together)
+- [What you need](#what-you-need)
 - [Install](#install)
 - [First use](#first-use)
+- [The helper](#the-helper)
 - [Using it on Linux](#using-it-on-linux)
 - [Using it on Android](#using-it-on-android)
 - [Text messages (SMS)](#text-messages-sms)
-- [The shell helper](#the-shell-helper)
-- [Status and limits](#status-and-limits)
-- [Security](#security)
-- [Troubleshooting](#troubleshooting)
-- [Development](#development)
+- [What works today](#what-works-today)
+- [Will it work on my desktop?](#will-it-work-on-my-desktop)
+- [Privacy and security](#privacy-and-security)
+- [When something doesn't work](#when-something-doesnt-work)
+- [Command line](#command-line)
+- [For developers](#for-developers)
 - [License](#license)
 
-## Requirements
+## How it fits together
 
-**Network.** All devices on the same Wi-Fi or LAN, able to reach each other
-on TCP port 47110. Discovery uses mDNS (UDP 5353); without it, devices are
-added by IP address.
+There are three pieces:
 
-**Linux computer**
+1. **The Linux program.** It runs quietly in the background and puts an icon
+   in your system tray.
+2. **The Android app.** You install it on your phone, and on a tablet if you
+   have one.
+3. **The helper.** This is a small program that comes inside the app. Android
+   doesn't let normal apps touch the sound of a phone call, or see what you
+   copy while they're in the background. The helper is started in a way that
+   does allow it. You don't need to root the phone.
 
-| Needed | For |
+You can skip the helper at first. Pairing, contacts, messages and dialing
+work without it. You'll want it for talking through the computer, and for
+having copied text sent by itself.
+
+A few words that come up later:
+
+| Word | What it means here |
 |---|---|
-| A Wayland compositor with `ext-data-control-v1` or `wlr-data-control` | Clipboard |
-| `wlr-layer-shell` in the compositor | Call popup and phone panel |
-| GTK 3 and gtk-layer-shell | Popup, panel |
-| PipeWire with `pw-cat`, or PulseAudio with `pacat` | Call audio (`androlinx sound-check` tests it) |
-| `pw-cli` and the `aec/libspa-aec-webrtc` plugin, or PulseAudio's `module-echo-cancel` (optional) | Echo cancelling and noise suppression during calls |
-| A system tray that shows StatusNotifierItem icons (optional) | Tray icon |
-| `adb` from Android platform tools (optional) | Starting the phone's helper from the computer |
-| Rust toolchain (stable) | Building |
+| Wayland, X11 | The two systems that draw windows on Linux. Most current desktops use Wayland. `echo $XDG_SESSION_TYPE` tells you which one you have. |
+| Compositor | The program that manages your windows on Wayland. GNOME and KDE have one built in. Sway and Hyprland are compositors themselves. |
+| Daemon | A program that runs in the background. Here it's `androlinx daemon`. The tray icon starts it for you. |
+| PipeWire, PulseAudio | The programs that handle sound on Linux. Your desktop already uses one of them. |
+| adb | Google's tool for talking to an Android phone from a computer. It's often packaged as `adb` or `android-tools`. |
+| Wireless debugging | An Android setting that lets adb work over Wi-Fi instead of a cable. |
 
-**Which desktops.** The Android side is the same everywhere. On Linux,
-three things depend on the desktop:
+## What you need
 
-| Desktop | Clipboard sync | Call popup and phone panel | Tray icon |
-|---|---|---|---|
-| Sway, Hyprland, niri, labwc, river, Wayfire and other wlroots-style compositors | Yes | Layered: on top, in a corner | With a bar that has a tray (e.g. waybar) |
-| KDE Plasma 6 | Yes (`ext-data-control-v1`) | Layered | Yes |
-| COSMIC | Yes | Layered | Yes |
-| GNOME | No | Ordinary window | With the AppIndicator extension |
-| Any X11 session | No | Ordinary window | Yes |
+**A shared network.** All devices have to be on the same Wi-Fi or home
+network.
 
-Calls, call audio, text messages and the command line work on all of them.
-Where clipboard sync is not available, `androlinx status` and the tray's
-tooltip say so; text copied on a phone still shows up in
-`androlinx history`. It is developed on a Smithay-based compositor, and
-every row was tried; see [Desktop checks](#desktop-checks).
+**A Linux computer** with:
 
-**Android phone or tablet**
+- A desktop. All the common ones work, on Wayland and on X11. See
+  [Will it work on my desktop?](#will-it-work-on-my-desktop)
+- GTK 3 and gtk-layer-shell, two libraries used to draw the windows. The
+  packages bring them along. The installer tells you if one is missing and how
+  to get it.
+- PipeWire or PulseAudio, for the sound of calls.
+- `adb`, if you want to start the phone's helper from the computer.
 
-| Needed | For |
-|---|---|
-| Android 12 or newer | The app |
-| A SIM or eSIM in one device | Calls and text messages; a device without one is a client of the phone |
-| The SMS permission for the app on the phone | Text messages on the other devices |
-| Developer options with Wireless debugging or USB debugging | Starting the helper (no root) |
-| JDK 17 and the Android SDK (platform 35) | Building |
-
-The build tools are only needed to build it yourself; the packages below
-need none of them.
+**An Android phone** with Android 12 or newer, and a SIM or eSIM for calls
+and text messages. A tablet doesn't need a SIM, because it uses the phone's
+line.
 
 ## Install
 
-### From the packages (nothing to build)
-
-Each release on GitHub carries ready-made files:
+Download the files from the
+[latest release](https://github.com/vitdevelop/androlinx/releases/latest).
+There's nothing to compile.
 
 | File | What it is |
 |---|---|
-| `androlinx-<version>-linux-x86_64.tar.gz` | The Linux programs with `install.sh` and `uninstall.sh` |
-| `AndroLinx-<version>.apk` | The app, for the phone and for a tablet |
-| `androlinx-<version>-android.tar.gz` | The same app with `install-android.sh`, to install it from a computer |
-| `SHA256SUMS` | Checksums of the files |
+| `androlinx_<version>-1_amd64.deb` | Linux: Debian, Ubuntu, Mint and others |
+| `androlinx-<version>-1.x86_64.rpm` | Linux: Fedora and openSUSE |
+| `androlinx-<version>-1-x86_64.pkg.tar.zst` | Linux: Arch, Manjaro and others |
+| `androlinx-<version>-linux-x86_64.tar.gz` | Linux: everything else, with an installer |
+| `AndroLinx-<version>.apk` | The app for your phone and tablet |
+| `androlinx-<version>-android.tar.gz` | The same app with a script that installs it from a computer |
+| `SHA256SUMS` | Checksums, if you want to verify the downloads |
 
-**Linux**
+### On Linux
+
+Pick the line for your distribution and run it in the folder with the download:
+
+```sh
+sudo apt install ./androlinx_*_amd64.deb                          # Debian, Ubuntu, Mint
+sudo dnf install ./androlinx-*.x86_64.rpm                         # Fedora
+sudo zypper install --allow-unsigned-rpm ./androlinx-*.x86_64.rpm # openSUSE
+sudo pacman -U ./androlinx-*-x86_64.pkg.tar.zst                   # Arch, Manjaro
+```
+
+Then open **AndroLinx** from your application menu, or run `androlinx-ui tray`.
+
+You need a 64-bit Intel or AMD computer with Debian 12, Ubuntu 22.04 or newer,
+or an up-to-date Fedora, openSUSE Tumbleweed or Arch. On anything else,
+[build it yourself](#building).
+
+On Arch, `adb` isn't installed along with it. If you want to start the phone's
+helper from the computer, install `android-tools`.
+
+To start AndroLinx when you log in:
+
+```sh
+mkdir -p ~/.config/autostart
+cp /usr/share/applications/androlinx.desktop ~/.config/autostart/
+```
+
+To remove it, use your package manager, for example `sudo apt remove androlinx`.
+Your pairings stay in `~/.local/share/androlinx`. Delete that folder if you
+don't need them any more.
+
+**Did you use `install.sh` before?** Remove the old copy first. Otherwise it
+keeps starting instead of the new one:
+
+```sh
+rm ~/.local/bin/androlinx ~/.local/bin/androlinx-ui ~/.local/share/applications/androlinx.desktop
+```
+
+Don't use the `uninstall.sh` of version 0.3.0 or older for this. It deletes your
+pairings along with the program.
+
+#### Without a package
+
+The `.tar.gz` works on other distributions too, as long as they aren't much
+older than the ones above:
 
 ```sh
 tar xzf androlinx-*-linux-x86_64.tar.gz
 cd androlinx-*-linux-x86_64
-./install.sh              # into ~/.local; add --autostart to start the tray with the session
+./install.sh
 androlinx-ui tray
 ```
 
-Nothing needs to be compiled: the programs are built for x86-64 Linux with
-glibc 2.34 or newer (Ubuntu 22.04, Debian 12, Fedora 35, current Arch,
-openSUSE Tumbleweed and later). On other processors, or older systems, build
-from source.
+This installs into `~/.local`, so it doesn't need `sudo`. Use
+`./install.sh --autostart` if you want AndroLinx to start when you log in. To
+install it for everyone on the computer, run
+`sudo PREFIX=/usr/local ./install.sh`.
 
-`install.sh` copies two programs, the desktop entry and the helper start
-script, and tells you if a library is missing. GTK 3, gtk-layer-shell and
-PipeWire come from the distribution's package manager; they are not in the
-package. `./uninstall.sh` removes it again (`--purge` also forgets the
-pairings). `PREFIX=/usr/local sudo ./install.sh` installs for all users.
+If the terminal says `androlinx-ui: command not found`, log out and back in. If
+that doesn't help, add `~/.local/bin` to your `PATH`.
 
-**Android**
+To remove it, run `./uninstall.sh` from the same folder. Add `--purge` to
+delete your pairings as well.
 
-Either open `AndroLinx-<version>.apk` on the device (Android asks once to
-allow installing from that source) and then use "Set up on this device" in
-the app to start the helper; or, from a computer with `adb`:
+#### If you have a firewall
+
+Let the other devices in. These are the commands for the two common ones:
+
+```sh
+sudo ufw allow 47110/tcp && sudo ufw allow 5353/udp      # Ubuntu and others with ufw
+
+sudo firewall-cmd --permanent --add-port=47110/tcp --add-port=5353/udp   # Fedora, openSUSE
+sudo firewall-cmd --reload
+```
+
+The first port carries everything. The second lets the devices find each
+other.
+
+### On the phone or tablet
+
+Copy `AndroLinx-<version>.apk` to the device and open it. Android asks once
+whether you want to allow installing from there.
+
+You can also do it from a computer with `adb`. This starts the helper for you
+too:
 
 ```sh
 tar xzf androlinx-*-android.tar.gz
 cd androlinx-*-android
-./install-android.sh      # installs the app and starts its helper
+./install-android.sh
 ```
 
-Open TCP port 47110 (and UDP 5353 for discovery) in the firewall if there is
-one.
+### Updating
 
-### From source
+Your pairings stay as they are. It's best to update all your devices at about
+the same time.
 
-Linux:
+**On Linux,** download the new version and install it the same way as the first
+time. Then restart AndroLinx, or the old version keeps running: choose "Quit" in
+the tray menu and run `androlinx-ui tray`. If you use the systemd service, run
+`systemctl --user restart androlinx` as well.
 
-```sh
-cd linux
-cargo build --release
-install -Dm755 target/release/androlinx target/release/androlinx-ui -t ~/.local/bin
-install -Dm644 ../contrib/androlinx.desktop -t ~/.local/share/applications
-```
-
-Android:
-
-```sh
-cd android
-./gradlew assembleRelease        # signed with the debug key unless a release key is set
-adb install app/build/outputs/apk/release/app-release.apk
-```
-
-Install the same APK on the phone and on any tablet.
-
-`scripts/package.sh` does both and writes the packages described above to
-`dist/`.
-
-To make a release, set the new version everywhere with
-`scripts/bump-version.sh 0.3.0`, commit, and push a matching tag:
-
-```sh
-scripts/bump-version.sh 0.3.0
-git commit -am "Release 0.3.0"
-git tag -a v0.3.0 -m "AndroLinx 0.3.0"
-git push origin main v0.3.0
-```
-
-GitHub then builds the packages and attaches them to the release
-(`.github/workflows/release.yml`); it stops if the tag and the version in the
-files differ. The app's version code follows its version (0.3.0 → 300), so
-each release installs over the one before, provided both are signed with the
-same key.
+**On Android,** open the new `.apk` and install it over the old one. Then start
+the [helper](#the-helper) again, so that it's the new one too. Run
+`androlinx helper --restart` with the phone plugged in, or reboot the phone if
+it starts the helper by itself.
 
 ## First use
 
-1. **Start the computer side.** Launch **AndroLinx** from your application
-   launcher, or run `androlinx-ui tray`. This puts an icon in the tray,
-   starts the daemon, and starts the helper on a phone attached over adb.
-2. **Open the app on the phone** and grant what it asks for: notifications,
-   phone, contacts, call log, text messages and microphone. Tap "Allow running in the
-   background" when it is offered.
-3. **Pair.** The computer appears under "Devices" on the phone; tap **Pair**.
-   If it does not appear, tap **Add** and enter the computer's IP address.
-   Both sides show a six digit code. Accept on both only if the codes are
-   the same.
-4. **Start the helper** (see [The shell helper](#the-shell-helper)) to get
-   automatic clipboard capture and call audio on your other devices.
-5. **Tablet:** install the app, open it, and pair it with the phone the same
-   way. Pair it with the computer too if you want the clipboard to go
-   between those two directly.
+1. **Start it on the computer.** Open **AndroLinx** from your application
+   menu, or run `androlinx-ui tray`. An icon appears in the tray.
+2. **Open the app on the phone.** Allow the permissions it asks for:
+   notifications, phone, contacts, call log, text messages and microphone.
+   If you see "Allow running in the background", tap that too.
+3. **Pair the two.** The computer shows up under "Devices" on the phone. Tap
+   **Pair**. Both screens show a six digit code. If the codes match, accept
+   on both. If the computer isn't in the list, tap **Add** and type its IP
+   address.
+4. **Start the helper.** The [next section](#the-helper) shows how.
+5. **Add your tablet,** if you have one. Install the app there and pair it
+   with the phone in the same way. Pair it with the computer as well if you
+   want the clipboard to work between those two.
 
 <p>
   <img src="docs/screenshots/android-pairing.png" width="230" alt="Phone: pairing request with code">
   <img src="docs/screenshots/linux-pairing.png" width="300" alt="Linux: pairing request with the same code">
 </p>
 
-## Using it on Linux
+## The helper
 
-### Tray and phone panel
+The helper lets you talk through your other devices and sends copied text
+by itself. It has to be started again each time the phone reboots. There are
+two ways to do that, and you only need one.
 
-Left click on the tray icon opens the phone panel; click again to close it.
-The menu lists the devices and has "Clipboard history", "Restart phone
-helper" and "Quit". The icon is green with a device connected, grey with
-none, red while a call rings and amber during a call; its tooltip names the
-caller and where the call is being talked.
+Both use Android's developer options. If you've never turned those on, open
+the phone's Settings, go to "About phone" and tap "Build number" seven
+times.
+
+### From the computer
+
+Turn on USB debugging in the developer options, plug the phone in, and run:
+
+```sh
+androlinx helper
+```
+
+The phone asks whether to trust this computer. After that you can unplug the
+cable, and the helper keeps running. The tray also starts it for you if the
+phone is plugged in when the tray starts.
+
+### From the phone, without a computer
+
+You set this up once. Afterwards the app starts the helper by itself, even
+after a reboot.
 
 <p>
-  <img src="docs/screenshots/linux-panel-keypad.png" width="270" alt="Linux panel: keypad">
-  <img src="docs/screenshots/linux-panel-contacts.png" width="270" alt="Linux panel: contacts">
-  <img src="docs/screenshots/linux-panel-recents.png" width="270" alt="Linux panel: recent calls">
+  <img src="docs/screenshots/android-helper-setup.png" width="230" alt="Helper setup steps in the app">
 </p>
 
-- Type a number and press Enter to call it, or type a name to search the
-  contacts (Enter calls the first match). Click a contact or a recent call
-  to call it.
-- During a call the keypad sends key tones.
-- Escape closes the panel. It takes the keyboard when it opens and hands it
-  back to the window that had it when the pointer leaves the panel.
-- `androlinx-ui phone` opens the panel directly; bind it to a key.
+1. Connect the phone to Wi-Fi and turn on Wireless debugging in the developer
+   options.
+2. In AndroLinx, tap "Set up on this device" on the home screen. If you don't
+   see it, the helper is already running. You can still set this up under
+   Settings › Helper › "Set up starting from this device".
+3. Tap "Open Developer options". AndroLinx shows a notification called "Set
+   up the helper". If Android asks to allow notifications, allow them and tap
+   the button again.
+4. Open Wireless debugging and tap "Pair device with pairing code". You'll
+   see a six digit code.
+5. **Keep that window open.** Pull down your notifications, tap "Enter code"
+   on the AndroLinx one, and type the code there.
+
+Step 5 looks odd, but there's a reason for it. Android closes the code window
+as soon as you leave Settings, so you can't switch to the app to type it.
+
+If it doesn't work:
+
+- **The notification still says "Set up the helper".** The app didn't notice
+  the code window. Type the port and the code together, for example
+  `37123 123456`. Take the port from the code window. The one on the Wireless
+  debugging page is a different port.
+- **It says "Pairing failed".** The window was closed or the code changed.
+  Open it again and use the new code.
+- **There's no notification.** Check that notifications are on for AndroLinx,
+  including the "Helper setup" category.
+
+If you turn Wireless debugging off later, that's fine. The app switches it on
+for a few seconds when it needs it, then off again. Android only allows this
+on a Wi-Fi network where you ticked "Always allow on this network".
+
+### Without the helper
+
+You can still answer and dial from your other devices, but you'll hear and
+speak on the phone itself. Copied text isn't sent by itself. To send it, open
+the app, tap "Send clipboard", or share the text to "Send to my devices".
+
+## Using it on Linux
+
+### The tray icon
+
+Click the tray icon to open the phone panel, and click it again to close it.
+Right click for the menu, which has your devices, the clipboard history and
+"Restart phone helper".
+
+The icon's colour tells you what's going on:
+
+| Colour | Meaning |
+|---|---|
+| Green | A device is connected |
+| Grey | Nothing is connected |
+| Red | A call is ringing |
+| Amber | You're in a call |
+
+### The phone panel
+
+<p>
+  <img src="docs/screenshots/linux-panel-recents.png" width="270" alt="Linux panel: recent calls and messages">
+  <img src="docs/screenshots/linux-panel-search.png" width="270" alt="Linux panel: searching for a person">
+  <img src="docs/screenshots/linux-panel-light.png" width="270" alt="Linux panel: light version">
+</p>
+
+The quickest way to call someone is to open the panel, type a few letters of
+their name and press Enter. The line under the field always tells you what
+Enter will do, so you won't call the wrong person by accident. Use the arrow
+keys to pick another result.
+
+The same field also finds messages and things you've copied. If you type a
+number, you can call it or write to it.
+
+The tabs at the bottom hold your recent calls and messages, your
+conversations, your contacts and the clipboard. Each person has a button to
+write to them and one to call them.
+
+<p>
+  <img src="docs/screenshots/linux-panel-contacts.png" width="270" alt="Linux panel: contacts">
+  <img src="docs/screenshots/linux-panel-clipboard.png" width="270" alt="Linux panel: clipboard history">
+  <img src="docs/screenshots/linux-panel-keypad.png" width="270" alt="Linux panel: keypad">
+</p>
+
+If you prefer a keypad, click the dots next to the field.
+
+A few keys that help:
+
+| Key | What it does |
+|---|---|
+| Up, Down, Enter | Pick a line and use it |
+| Ctrl+1 to Ctrl+4 | Switch between the tabs |
+| Escape | Go back, clear the field, or close the panel |
+
+If you'd like a keyboard shortcut for the panel, bind one to
+`androlinx-ui phone`.
+
+The windows are dark or light, depending on what your desktop is set to.
 
 ### Calls
 
-The daemon opens a popup for pairing requests, ringing calls and calls
-handled from the computer (`--no-ui` turns that off).
+When the phone rings, a small popup appears.
 
 <p>
   <img src="docs/screenshots/linux-incoming.png" width="300" alt="Linux: incoming call">
   <img src="docs/screenshots/linux-call.png" width="300" alt="Linux: call in progress">
+  <img src="docs/screenshots/linux-two-calls.png" width="300" alt="Linux: two calls, one on hold">
 </p>
 
-"Talk here" moves the conversation to the computer's microphone and
-speakers, "To phone" moves it back. With two calls, the cards have Swap and
-Merge. The volume slider sets how loud the caller is.
+- **Answer here** picks up, and you talk through the computer.
+- **Ignore** puts the popup away. The phone keeps ringing.
+- **To phone** moves the conversation to the phone. **Talk here** brings it
+  back to the computer.
+- **Keypad** sends tones, for menus like "press 1 for support".
+- **Swap** and **Join calls** appear when you have two calls.
+- The slider changes how loud the caller is.
 
-"Hide" in the corner of the call card puts the popup away for the rest of
-the call, when it covers something you need; the call and its audio go on.
-Click the tray icon (or "Show call" in its menu) to bring it back. A new
-call, ringing or dialed, brings it back by itself. "Ignore" on a ringing call
-puts away only that call's popup; it keeps ringing on the phone. Where the
-popup is an ordinary window (GNOME, X11), closing the window does the same.
-`androlinx popup hide` and `androlinx popup show` do the same from the
-command line, for a key binding.
+The popup ignores clicks for a moment after it appears or changes. That way you
+don't pick up a call by accident when it opens right where you were about to
+click.
 
-When the phone or the computer moves to another Wi-Fi access point during a
-call (a repeater and the router, for example), the call stays where it is
-being talked and its audio comes back by itself within a few seconds. If the
-device is not back within 20 seconds, the audio returns to the phone.
+**If the popup is in your way,** click **Hide**. The call carries on, and the
+tray icon turns amber. Click the icon to bring the popup back.
 
-### Text messages
+You can also click the small arrow next to Hide. That folds the popup into a
+narrow strip, so you can still see the time and hang up:
 
-The panel has a "Messages" tab; see [Text messages (SMS)](#text-messages-sms).
+<p>
+  <img src="docs/screenshots/linux-call-small.png" width="300" alt="Linux: the call folded into a small strip">
+</p>
+
+You can walk around during a call. If the phone moves from one Wi-Fi access
+point to another, the sound comes back within a few seconds, and the popup
+shows how long it will wait. If the connection stays away for 20 seconds, the
+call goes back to the phone so you can carry on there.
+
+<p>
+  <img src="docs/screenshots/linux-reconnecting.png" width="300" alt="Linux: waiting for the phone to reconnect">
+</p>
 
 ### Clipboard
 
-Copy as usual: text goes to the paired devices and what they copy arrives
-here. The tray menu's "Clipboard history" has the last entries; choosing one
-copies it again, here and on the other devices. The history holds 50 texts,
-lives in memory only, and is gone when the daemon stops.
+Copy and paste as you normally do. Text you copy goes to your other devices,
+and theirs comes to you.
 
-### Command line
-
-```
-androlinx-ui tray             tray icon; starts the daemon and the helper
-androlinx-ui phone            phone panel: keypad, contacts, recents, messages
-
-androlinx status              devices, pairing requests, calls, whether clipboard sync works here
-androlinx status --json       the same as JSON
-androlinx watch               every change of that state, as JSON lines
-androlinx connect <address>   connect to a device by IP (host or host:port) and keep it
-androlinx pair <device>       accept a pairing request (--reject to decline)
-androlinx forget <device>     unpair
-
-androlinx dial <number>       call through the phone, talk here
-androlinx dial <number> --no-audio   call through the phone, talk on the phone
-androlinx answer | reject | hangup
-androlinx hold | resume | merge   hold the call, take the held one back (swap), join two calls
-androlinx audio on|off        move the current call's audio here / back to the phone
-androlinx mute on|off
-androlinx volume <percent>    how loud the caller is (100 = as received)
-androlinx dtmf <digits>       key tones into the current call
-androlinx popup hide|show     put the call popup away until the call ends / bring it back
-androlinx contacts [text]     the phone's contacts
-androlinx log                 the phone's recent calls
-
-androlinx sms                 the phone's text message conversations
-androlinx sms <number|name>   one conversation
-androlinx sms <number> <text> send a text message through the phone
-
-androlinx clip <text>         put text on the clipboard of all devices
-androlinx history             what was copied, newest first
-androlinx history --use <n>   copy entry n again, here and on the other devices
-androlinx history --clear     forget the history
-
-androlinx sound-check         check that call audio plays and records here (--seconds <n>, default 3)
-androlinx helper [serial]     start the helper on phones attached over adb (--restart to start it again)
-androlinx daemon              the daemon alone, without the tray
-```
-
-`androlinx sound-check` opens the microphone and the speakers the way a call
-does, plays silence and counts what the microphone delivers; nothing recorded
-is kept. It names the sound server it used.
-
-`androlinx daemon` takes `--port <port>` (default 47110), `--name <name>`
-(shown on the other devices; the host name by default), `--data-dir <dir>`
-(identity and paired devices), `--no-ui` (no popup for calls and pairing),
-`--no-clipboard` and `--no-mdns`. To run it without the tray, use
-`androlinx daemon` or the systemd user unit in `contrib/androlinx.service`.
-
-Environment variables:
-
-| Variable | Effect |
-|---|---|
-| `ANDROLINX_AUDIO=pipewire` or `pulse` | Sound server for call audio; by default PipeWire when it runs, otherwise PulseAudio |
-| `ANDROLINX_NO_EC=1` | Call audio without echo cancelling and noise suppression |
-| `ANDROLINX_SOCK=<path>` | Control socket of the daemon, for running a second one |
-| `RUST_LOG=debug` | More detail in the daemon's log |
+The Clipboard tab of the panel keeps the last 50 texts, and so does "Clipboard
+history" in the tray menu. Pick one to copy it again. The history is only kept
+in memory, so it's gone when AndroLinx stops.
 
 ## Using it on Android
-
-The app decides its role from the SIM. With a SIM (or eSIM) the device
-shares its calls with your other devices and can also use another phone's
-line; the sharing can be switched off in Settings. Without a SIM it is only
-a client: the phone's calls ring on it, and its "Phone" screen has the
-phone's keypad, contacts and recent calls.
 
 <p>
   <img src="docs/screenshots/android-home.png" width="230" alt="Phone: home">
@@ -338,13 +422,17 @@ phone's keypad, contacts and recent calls.
   <img src="docs/screenshots/android-settings.png" width="230" alt="Settings">
 </p>
 
-- **Home** shows this device, what needs attention (pairing requests,
-  missing permissions, the helper), and the paired devices. Pull down to try
-  offline devices again right away and to search the network again.
-- **Settings** has the device name, call sharing, the helper, when to stay
-  reachable with the screen off, and **Exit AndroLinx**.
+The app checks whether the device has a SIM. If it does, the device shares its
+calls with the others. If it doesn't, like most tablets, it uses the phone's
+line instead. You can turn sharing off in Settings.
 
-### Calls on a tablet or second phone
+The home screen shows your devices and anything that needs your attention.
+Pull down to look for devices again.
+
+### Calls on a tablet or a second phone
+
+"Phone" has a keypad, the phone's contacts and its recent calls. Hold 0 to
+type a +.
 
 <p>
   <img src="docs/screenshots/client-keypad.png" width="200" alt="Keypad">
@@ -352,8 +440,9 @@ phone's keypad, contacts and recent calls.
   <img src="docs/screenshots/client-recents.png" width="200" alt="The phone's recent calls">
 </p>
 
-"Phone" has the keypad (long press 0 for +), the phone's contacts and its
-recent calls. Pull a list down to read it from the phone again.
+When you answer or place a call, you get a normal call screen with mute,
+keypad, speaker, hold and so on. You can also hang up, mute and hold from the
+notification.
 
 <p>
   <img src="docs/screenshots/client-incoming.png" width="200" alt="Incoming call over another screen">
@@ -362,88 +451,73 @@ recent calls. Pull a list down to read it from the phone again.
   <img src="docs/screenshots/client-call-keypad.png" width="200" alt="Keypad during a call">
 </p>
 
-A call taken or placed here opens the call screen. Its controls stand in an
-even grid (mute, keypad, speaker, hold, add a call, merge, move the audio
-back to the phone; only the ones that apply are shown) above a wide **End
-call** button. On a wide screen the caller is on the left and the controls
-are on the right; on a screen too short for everything, it scrolls.
-
 <p>
   <img src="docs/screenshots/tablet-call-landscape.png" width="520" alt="Call screen on a tablet in landscape">
   <img src="docs/screenshots/client-notification.png" width="200" alt="Call notification">
 </p>
 
-The call notification has Hang up, Mute and Hold.
-
-Hold, merge, per-call control and real key tones need Android's "manage
-ongoing calls" permission for the app on the phone. It cannot be granted
-from the screen; the helper grants it the first time it runs, and it stays
-granted.
-
-### Text messages
-
-See [Text messages (SMS)](#text-messages-sms).
+Hold and Merge show up after the helper has run on the phone once. They need
+a permission that only the helper can turn on, and it stays on from then on.
 
 ### Clipboard
 
-With the helper running on a device, what you copy there is sent by itself.
-Without it, Android does not let an app see the clipboard in the background:
-send it with the "Send clipboard" tile, the button in the app's
-notification, or by sharing text to "Send to my devices".
+With the helper running, text you copy is sent by itself. Without it, tap
+"Send clipboard" in the app or in its notification.
 
 <p>
   <img src="docs/screenshots/android-clipboard.png" width="230" alt="Clipboard history">
 </p>
 
-"Clipboard history" lists what was copied here and on the paired devices,
-with the device it came from. Tap an entry to copy it again, here and on the
-other devices. The history holds 50 texts, lives in memory only, and is gone
-when the app stops. Text that Android marks as sensitive (password managers
-do that) is neither sent nor listed.
+"Clipboard history" shows what was copied and on which device. Tap an entry to
+copy it again. As on Linux, it holds 50 texts and is gone when the app stops.
 
-### Staying reachable
+Passwords copied from a password manager are normally marked as sensitive.
+Those are never sent or listed.
 
-A phone that has gone to sleep does not answer on the network (measured on a
-Pixel 9 Pro: Wi-Fi stays connected, but about 40 seconds after the screen
-goes off nothing reaches the app until the screen is on again). The app
-therefore keeps the processor and Wi-Fi awake, which costs battery. Under
-"Stay reachable with the screen off" you choose when: while a paired device
-is connected (kept for five minutes after the last one disconnects), while
-charging, or always. The first two are on by default. With all three off,
-calls, contacts and the clipboard work only while the screen is on.
+### Battery
 
-### Exit
+When an Android phone sleeps, it stops answering on the network. That can
+happen less than a minute after the screen goes off. To let calls reach your
+other devices, the app keeps the phone awake in the background, and that uses
+some battery.
 
-"Exit AndroLinx" in Settings, or "Exit" in the app's notification, stops
-everything on that device: it disconnects from the other devices, removes
-the notification and releases the locks. It stays stopped, also after a
-reboot or an app update, until you open the app again. The helper is not
-killed: it waits, and continues when the app is opened.
+You decide when it does this, in Settings under "Stay reachable with the
+screen off":
+
+- **While a paired device is connected** (on by default). It stops five
+  minutes after the last device disconnects.
+- **While charging** (on by default).
+- **Always.**
+
+If you turn all three off, AndroLinx only works while the screen is on.
+
+### Closing the app
+
+"Exit AndroLinx" in Settings stops everything on that device, and so does
+"Exit" in the notification. It stays closed, even after a reboot, until you
+open it again.
 
 ## Text messages (SMS)
 
-The phone's SMS can be read and answered on the computer and on a tablet.
-The messages stay on the phone: the other devices ask for them when you look,
-and send through the phone.
+Your messages stay on the phone. The other devices ask the phone for them when
+you look, and send new ones through it. You don't have to change the
+messaging app you use now.
 
-### 1. On the phone: allow it
+### On the phone
 
-Open AndroLinx on the phone and tap **Grant** on the "Permissions needed"
-card to give it the SMS permission. "Share this phone's text messages" in
-Settings is on by default; switch it off to keep messages on the phone only.
-The phone's own messaging app stays the default one, and a message sent from
-another device is stored on the phone like any other.
+Tap **Grant** on the "Permissions needed" card and allow SMS. If you'd rather
+keep your messages on the phone, turn off "Share this phone's text messages"
+in Settings.
 
 <p>
   <img src="docs/screenshots/android-sms-permission.png" width="230" alt="Phone: the app asks for the SMS permission">
   <img src="docs/screenshots/android-settings.png" width="230" alt="Phone: Share this phone's text messages in Settings">
 </p>
 
-### 2. On a tablet or second phone
+### On a tablet or a second phone
 
-Once the phone shares its messages, a **Messages** tile appears on the home
-screen. It lists the conversations (pull down to read them again); tap one to
-read and answer it, or "New" to write to a number.
+Open **Messages** on the home screen. Tap a conversation to read and answer
+it, or "New" to write to someone else.
 
 <p>
   <img src="docs/screenshots/client-home.png" width="200" alt="Tablet: home with the Messages tile">
@@ -451,28 +525,42 @@ read and answer it, or "New" to write to a number.
   <img src="docs/screenshots/client-thread.png" width="200" alt="Tablet: one conversation">
 </p>
 
-A message arriving on the phone shows a notification here. Tap it to open
-the conversation, or answer straight from the notification with Reply.
+New messages show up as notifications, and you can reply right there.
 
 <p>
   <img src="docs/screenshots/client-message-notification.png" width="200" alt="Tablet: notification of a new message">
   <img src="docs/screenshots/client-message-reply.png" width="200" alt="Tablet: answering from the notification">
 </p>
 
-### 3. On Linux
+### On Linux
 
-The panel's **Messages** tab lists the conversations. Click one to read and
-answer it; type a number (or a name) in the field at the top and press Enter
-to start a new one. A message arriving on the phone opens a card with Reply
-(opens the conversation) and Dismiss.
+A new message pops up in the corner, and you can answer it right there. If
+several people write at once, you get one list instead of a pile of popups.
+Nothing you're typing elsewhere ends up in the popup. It only takes the
+keyboard after you click its reply field.
 
 <p>
-  <img src="docs/screenshots/linux-panel-messages.png" width="330" alt="Linux panel: conversations">
-  <img src="docs/screenshots/linux-panel-thread.png" width="330" alt="Linux panel: one conversation">
-  <img src="docs/screenshots/linux-message.png" width="220" alt="Linux: cards for arrived messages">
+  <img src="docs/screenshots/linux-message.png" width="300" alt="Linux: a new message with a reply field">
+  <img src="docs/screenshots/linux-messages-card.png" width="300" alt="Linux: messages from several people in one card">
 </p>
 
-### 4. From the command line
+Your conversations are in the **Messages** tab of the phone panel. To start a
+new one, open that tab, type a number or a name and press Enter.
+
+<p>
+  <img src="docs/screenshots/linux-panel-messages.png" width="270" alt="Linux panel: conversations">
+  <img src="docs/screenshots/linux-panel-thread.png" width="270" alt="Linux panel: one conversation">
+</p>
+
+If you leave a conversation in the middle of a reply, the text is still there
+when you come back.
+
+A message that arrives while the panel is open stays marked as new until you
+move the mouse over the panel or press a key there. So you won't miss one that
+came while you were away from the computer.
+
+It works in a terminal too. A `*` means there are unread messages, and a `>`
+means the last message was yours.
 
 ```console
 $ androlinx sms
@@ -489,252 +577,300 @@ $ androlinx sms 5550102 Sure, in ten minutes
 Sent to 5550102.
 ```
 
-`*` marks a conversation with unread messages, `>` a last message that was
-sent from the phone's side. The other side can be given as a number, or as
-the name of an existing conversation.
+### Good to know
 
-### 5. How it travels
+- Only plain SMS works. Picture messages, group messages (MMS) and RCS chats
+  don't.
+- Reading a message on another device doesn't mark it as read on the phone.
+- If a message can't be sent, you're told why, and the text is kept. "Perhaps
+  not sent" means the phone didn't answer in time. Have a look on the phone
+  before you send it again.
+- With two phones, the panel on Linux shows the conversations of both. The top
+  of a conversation says which phone it's on, and replies and calls from there
+  go through that phone. Contacts and recent calls come from only one of the
+  two, and calls you start there go through it as well.
 
-A device that shares its messages announces the `sms` capability. The others
-ask it for the conversation list or one conversation, ask it to send, and
-are told when a message arrives; everything goes over the same paired,
-encrypted connection as calls and the clipboard. The messages are in
-[docs/PROTOCOL.md](docs/PROTOCOL.md) (`query`, `data`, `sms_send`, `sms`).
+## What works today
 
-### Limits
+AndroLinx is young, so here is how far each part has been tested.
 
-- Only SMS: no MMS (pictures, group messages) and no RCS chats.
-- Messages read on another device are not marked as read on the phone.
-- Nothing is stored on the other devices.
-- A paired device can read and send the phone's messages, which often carry
-  login codes. Pair only your own devices.
+**Used on real devices** (a phone and a tablet): pairing, the clipboard,
+contacts, recent calls, dialing, the helper, and talking through another
+device.
 
-## The shell helper
+**Tested only on Android emulators so far:** text messages, the hold and merge
+buttons, exiting the app, and starting the helper without a computer.
 
-Android does not let an app read the clipboard in the background or touch
-call audio. The adb shell user may do both, so the app ships a small helper
-that runs as that user. It needs no root, and has to be started after each
-reboot of the phone. There are two ways.
+**Depends on your phone or carrier:**
 
-**From a computer** with the phone on USB or wireless debugging:
+- **The sound of calls.** Every phone model handles call sound a little
+  differently, and some won't let the helper reach it. Settings › Helper in
+  the app tells you what yours allows:
 
-```sh
-androlinx helper        # also done by the tray when it starts
-```
+  | The app says | What it means |
+  |---|---|
+  | "Calls can be taken on your other devices" | You can listen and talk there |
+  | "Calls can be heard on your other devices, but you speak into this phone" | You can listen there, but have to talk into the phone |
+  | "This phone does not expose call audio" | You can answer and dial there, but have to talk on the phone |
 
-**From the phone itself, no computer.** The app contains an adb client that
-talks to the phone's own Wireless debugging:
+  In the first test on a real phone, the caller was hard to hear on the
+  computer, and heard mostly noise themselves. The sound has been reworked
+  since then. If you try AndroLinx on another phone, please
+  [open an issue](https://github.com/vitdevelop/androlinx/issues) and say how
+  it went.
+- **Joining two calls.** Your carrier has to support it.
+- **Tones in phone menus** ("press 1 for…"). They're sent, but haven't been
+  tried against a real phone menu yet.
 
-<p>
-  <img src="docs/screenshots/android-helper-setup.png" width="230" alt="Helper setup steps in the app">
-</p>
+**Not there yet:**
 
-1. Connect the phone to Wi-Fi and turn on Wireless debugging in Developer
-   options.
-2. In AndroLinx tap "Set up on this device" on the home screen. When the
-   helper is already running (started from a computer), that card is not
-   there: use Settings › Helper › "Set up starting from this device".
-3. Tap "Open Developer options". AndroLinx puts up a "Set up the helper"
-   notification. Allow notifications if asked, then tap the button again.
-4. Open Wireless debugging and tap "Pair device with pairing code". A dialog
-   shows a six digit code and an address with a port.
-5. Leave that dialog open, pull down the notifications, tap "Enter code" on
-   the AndroLinx notification and type the six digit code. (Android closes
-   the pairing dialog when Settings leaves the screen, so the code cannot be
-   typed in the app.)
+- Copying images or files, and sending files
+- Sharing the screen or controlling the phone remotely
+- Picture messages (MMS) and RCS chats
+- A connection over Bluetooth
+- Passing the clipboard along. If your tablet and computer are both paired
+  with the phone but not with each other, they don't share a clipboard. Pair
+  them and they will.
 
-If it does not work:
+## Will it work on my desktop?
 
-- **The notification keeps saying "Set up the helper".** The app did not
-  notice the pairing dialog by itself. Type the port and the code as the
-  dialog shows them, for example `37123 123456`. Use the port from the
-  pairing dialog, not the one on the Wireless debugging page: they differ.
-- **"Pairing failed".** The dialog was closed or shows a new code. Open it
-  again and type the code it shows now.
-- **No notification.** Notifications for AndroLinx are off, or the "Helper
-  setup" category is.
+Yes, most likely. Calls, messages and the clipboard work on all the desktops
+below. What differs is how the windows look and where the tray icon goes.
 
-That is done once. From then on the app starts the helper by itself: when
-the app starts after a reboot, when Wi-Fi comes back, and when the helper
-disappears. If Wireless debugging is off the app switches it on for the few
-seconds it needs and off again; Android only allows that on a Wi-Fi network
-where Wireless debugging was allowed before ("Always allow on this network").
+These ten were tried in a virtual machine with Arch Linux, in December 2026:
 
-The helper keeps running after the cable is unplugged, restarts itself after
-an app update, and only talks to the app (loopback socket, random token
-delivered through a channel only shell can use).
-
-Without the helper: copied text is sent when you open the app, tap "Send
-clipboard" in its notification, or share text to "Send to my devices"; calls
-can be answered and dialed remotely but are heard on the phone.
-
-## Status and limits
-
-Built and tested against Android emulators (Android 16 and 17, stock AOSP
-images, not rooted) and a Smithay-based compositor. On physical devices
-(Pixel 9 Pro with GrapheneOS, Pixel Tablet) pairing, the clipboard,
-contacts, the call log, dialing and the helper have run; hold, merge, exit
-and starting the helper without a computer have only run on the emulator so
-far.
-
-| Feature | State |
-|---|---|
-| Pairing, encrypted transport, reconnects | Works |
-| Clipboard Linux ↔ Android ↔ Android (text) | Works |
-| Clipboard history | Works; in memory only |
-| Automatic clipboard capture on Android | Works with the shell helper; without it, by opening the app, the notification button or the share sheet |
-| Call notification, answer, decline, hang up, dial | Works |
-| Call audio on Linux or tablet | Works on the emulator through the shell helper; on a real phone it depends on the phone's audio hardware layer (see below) |
-| Phone panel on Linux and "Phone" on a tablet: keypad, contacts, recent calls | Works |
-| Key tones during a call ("press 1 for…") | Real key tones played by the phone once call control is on; otherwise sent as sound into the call (needs the call audio on the computer). Not verified against a real menu system |
-| Hold, resume, second call, swap, merge into a conference | Works on the emulator from Linux and from a tablet, once call control is on. Whether a merge succeeds depends on the mobile network |
-| Starting the helper without a computer | Works on the emulator (Android 16), also after a reboot |
-| Role by SIM | Works |
-| Discovery on the LAN (mDNS) | Works between Android devices; the Linux side is added by address if it is not found |
-| Clipboard between two devices that are paired only through a third | Not relayed: pair the two with each other |
-| Images and files on the clipboard, file transfer | Not implemented |
-| Screen sharing, remote control | Not implemented |
-| Bluetooth transport | Not implemented |
-| Text messages (SMS): conversations, reading, sending, notice of new ones, reply from the notification | Works on the emulator from Linux and from a second Android device; not run on a physical phone yet |
-| MMS, RCS chats, marking messages read | Not implemented |
-
-### Desktop checks
-
-The parts of the Linux side that depend on the desktop were checked on ten
-desktops in a virtual machine (Arch Linux, December 2026, no phone
-attached):
-
-1. `androlinx status` says whether clipboard sync is available.
-2. Text copied on the desktop (`wl-copy`, `xclip` on X11) appears in
-   `androlinx history`.
-3. `androlinx history --use 2` puts an older entry back on the desktop's
-   clipboard (read back with `wl-paste`).
-4. `androlinx-ui phone` opens the phone panel.
-5. `androlinx-ui tray` shows its icon.
-
-| Desktop | Version | Copy on the desktop → AndroLinx | AndroLinx → desktop clipboard | Phone panel | Tray icon |
-|---|---|---|---|---|---|
-| Sway | 1.12 | Yes | Yes | Layered, top right | In waybar |
-| Hyprland | 0.57 | Yes | Yes | Layered, top right | In waybar |
-| niri | 26.04 | Yes | Yes | Layered, top right | In waybar |
-| labwc | 0.20 | Yes | Yes | Layered, top right | In waybar |
-| river | 0.3 (river-classic) | Yes | Yes | Layered, top right | In waybar |
-| Wayfire | 0.11 | Yes | Yes | Layered, top right | In waybar |
-| KDE Plasma | 6.8 | Yes | Yes | Layered, top right | In the system tray |
-| COSMIC | 1.12 | Yes | Yes | Layered, top right | In the panel |
-| GNOME | 51 | No; status says so | No | Ordinary window | With the AppIndicator extension |
-| Xfce on X11 | 4.20 | No; status says so | No | Ordinary window | In the panel |
-
-river 0.5 needs a separate window manager and was not tried. Call audio
-was checked with `androlinx sound-check` on PipeWire 1.6, PipeWire's
-PulseAudio service and PulseAudio 17, echo cancelling included.
+| Desktop | Version | Clipboard | Popup and panel | Tray icon |
+|---|---|---|---|---|
+| KDE Plasma | 6.8 | Yes | In a corner, on top | Yes |
+| COSMIC | 1.12 | Yes | In a corner, on top | Yes |
+| GNOME | 51 | Yes, needs Xwayland | Popup in a corner, panel is a normal window | With the AppIndicator extension |
+| Xfce (X11) | 4.20 | Yes | Popup in a corner, panel is a normal window | Yes |
+| Sway | 1.12 | Yes | In a corner, on top | In a bar such as waybar |
+| Hyprland | 0.57 | Yes | In a corner, on top | In a bar such as waybar |
+| niri | 26.04 | Yes | In a corner, on top | In a bar such as waybar |
+| labwc | 0.20 | Yes | In a corner, on top | In a bar such as waybar |
+| river | 0.3 (river-classic) | Yes | In a corner, on top | In a bar such as waybar |
+| Wayfire | 0.11 | Yes | In a corner, on top | In a bar such as waybar |
 
 <p align="center">
   <img src="docs/screenshots/linux-desktops.png" width="900" alt="The phone panel on Sway, Hyprland, niri, labwc, river, Wayfire, KDE Plasma, COSMIC, GNOME and Xfce">
 </p>
 
-To check your own desktop, start the tray and run:
+**Why does GNOME differ?** On Wayland, a program can't watch the clipboard in
+the background or keep a window on top unless the desktop offers an extension
+for it. AndroLinx uses `ext-data-control-v1` or `wlr-data-control` for the
+clipboard, and `wlr-layer-shell` for the windows. GNOME has neither. For the
+clipboard and the popup, AndroLinx goes through Xwayland there, the part of
+GNOME that runs older X11 programs. It's normally installed already.
+
+Other Wayland desktops that have these extensions should work too.
+
+If your desktop isn't in the table, start AndroLinx and try this:
 
 ```sh
-androlinx status | grep -i clipboard   # prints a line only when clipboard sync is unavailable
-wl-copy "check"; androlinx history | head -1   # on X11: xclip -selection clipboard
-androlinx-ui phone                     # the panel: in a corner on top, or an ordinary window
-androlinx sound-check                  # call audio plays and records
+androlinx status            # says so if the clipboard isn't available
+androlinx-ui phone          # opens the phone panel
+androlinx sound-check       # checks that the sound of calls works
 ```
 
-### What a real phone still has to prove
+## Privacy and security
 
-Call audio uses Android's call audio interception API from a process running
-as the adb shell user. The emulator supports it; a physical phone only does if
-its audio hardware layer exposes the telephony streams. The app reports which
-of three cases the phone is in, under "Background helper":
+- **Your data stays on your network.** The devices talk to each other
+  directly, and there's no server in between. Everything they send is
+  encrypted.
+- **Always compare the pairing code.** If the codes match, you're connected to
+  your own device. If they don't, someone else may be in the middle, so
+  decline.
+- **Only pair devices you own.** A paired device can see everything you copy,
+  make calls from your phone, and read your contacts, recent calls and text
+  messages. Text messages often contain login codes.
+- **Passwords marked as sensitive aren't sent.** Password managers usually do
+  this. Everything else you copy is sent, and stays in the clipboard history
+  of your paired devices until AndroLinx stops there.
 
-- **calls can be taken on your other devices**: full two-way audio;
-- **heard on other devices, but you speak into this phone**: only the
-  caller's voice can be captured (listen-only fallback);
-- **does not expose call audio**: calls can still be controlled remotely, the
-  audio stays on the phone.
+For those who want the details: connections use TLS, and both sides prove who
+they are with their own certificate. Until you've accepted a device on both
+ends, it can't do anything except ask to pair. The computer keeps its private
+key in `~/.local/share/androlinx/key.der`, readable only by you. Android keeps
+its key in the Android Keystore.
 
-The emulator's modem carries no real sound, so the tests prove that audio
-frames flow in both directions at the right rate, not what they sound like.
-On Linux the call runs through PipeWire's echo-cancel module with the WebRTC
-processor (echo cancelling, noise suppression, automatic microphone level);
-it is loaded for the duration of a call and needs `pw-cli` and the
-`aec/libspa-aec-webrtc` plugin. Without PipeWire, the call goes through
-PulseAudio (`pacat`) and its `module-echo-cancel`. `ANDROLINX_AUDIO=pipewire`
-or `ANDROLINX_AUDIO=pulse` chooses one; `ANDROLINX_NO_EC=1` uses the plain
-devices. The call card has a volume slider for the caller's voice
-(`androlinx volume <percent>`). A first test on a Pixel 9 Pro (GrapheneOS)
-gave intelligible but faint audio towards the computer and unusable audio
-towards the caller; the processing above and a buffer on the phone were
-added after it and have not been confirmed on that phone yet.
+## When something doesn't work
 
-## Security
+**The devices don't see each other.** Check that they're on the same Wi-Fi and
+that the [firewall](#if-you-have-a-firewall) lets them through. Guest networks often keep
+devices apart on purpose. You can also connect by IP address, with **Add** in
+the app or `androlinx connect <address>` on Linux.
 
-- All traffic is TLS with mutual authentication. Devices are identified by the
-  fingerprint of their self-signed certificate; nothing but the pairing
-  handshake is accepted from a device until the user has accepted it on both
-  ends. Compare the code: it is what defeats a device in the middle.
-- A paired device is fully trusted: it reads everything you copy, can place
-  calls from your phone, can read the phone's contacts and call log, and can
-  read and send its text messages (which often carry login codes). Pair only your own devices.
-- Clipboard entries marked sensitive (Android) or carrying a password manager
-  hint (Linux) are not sent. Everything else you copy is, and is kept in the
-  clipboard history (in memory, not on disk) of every paired device.
-- On Android the private key is in the Android Keystore; on Linux in
-  `~/.local/share/androlinx/key.der` (mode 600).
-- The control hooks of the app (`ControlReceiver`, starting `SyncService`) are
-  restricted to adb shell and the system.
+**A paired device is shown as offline.** Pull down on the home screen to try
+again. If this happens each time the phone's screen turns off, look at the
+[battery settings](#battery) and allow the app to run in the background.
 
-## Troubleshooting
+**The helper isn't running.** It stops when the phone reboots. Run
+`androlinx helper` with the phone plugged in, or
+[set the phone up](#from-the-phone-without-a-computer) to start it by itself.
 
-- **The other device does not appear under "Devices".** Check that both are
-  on the same network and that port 47110 is open on the computer. Add it by
-  IP address ("Add" in the app, `androlinx connect <address>` on Linux).
-  Guest networks and "client isolation" on an access point block devices
-  from reaching each other.
-- **Paired, but "offline".** Pull down on the home screen to retry at once.
-  If the phone drops off whenever its screen goes dark, check "Stay
-  reachable with the screen off" and that the app is allowed to run in the
-  background.
-- **"Helper is not running" after a reboot.** It has to be started after each
-  reboot: `androlinx helper` with the phone on adb, or set up the start from
-  the phone itself once.
-- **Calls ring on the computer but the sound stays on the phone.** The
-  helper is not running, or the phone does not expose call audio (the app
-  says which under "Helper").
-- **No Hold or Merge buttons.** They appear once the helper has run on the
-  phone at least once.
-- **No "Messages" on the other devices.** The phone has to grant the app the
-  SMS permission and share its messages (Settings). If Android refuses the
-  permission for an app installed outside a store, open the app's page in
-  the system settings and choose "Allow restricted settings" in its menu.
-- **The popup and the panel are ordinary windows.** The desktop does not
-  offer `wlr-layer-shell` (GNOME, X11); they still work, and the popup is
-  raised and marked urgent when a call rings.
-- **Nothing is copied to or from Linux.** The desktop has to offer
-  `ext-data-control-v1` or `wlr-data-control`; `androlinx status` prints
-  "Clipboard sync: unavailable" otherwise. See [Desktop checks](#desktop-checks).
-- **No tray icon.** The desktop needs a tray: a bar with one (waybar) on
-  tiling compositors, the AppIndicator extension on GNOME.
-- **No sound on the computer during calls.** Run `androlinx sound-check`: it
-  says whether PipeWire or PulseAudio plays and records here.
-- **The call goes quiet after a Wi-Fi change.** It comes back by itself
-  within a few seconds; if the device is not back within 20 seconds, the
-  audio returns to the phone.
+**My computer rings, but the sound stays on the phone.** Either the helper
+isn't running, or your phone doesn't give access to the sound of calls.
+Settings › Helper in the app tells you which.
 
-## Development
+**There's no sound on the computer during a call.** Run
+`androlinx sound-check`. It plays silence, listens to the microphone for a few
+seconds, and tells you what's missing. Nothing is saved.
+
+**The call went quiet when I changed Wi-Fi.** Give it a few seconds. If the
+connection doesn't come back within 20 seconds, the call returns to the phone.
+
+**I don't see Hold or Merge.** Start the helper on the phone once and they'll
+appear.
+
+**I don't see Messages.** Allow SMS for the app on the phone, and check that
+"Share this phone's text messages" is on. Android sometimes blocks this
+permission for apps that don't come from a store. In that case, open the app's
+page in Android's settings and choose "Allow restricted settings" from its
+menu.
+
+**The clipboard doesn't work on Linux.** Run `androlinx status`. If it says
+"Clipboard sync: unavailable", the reason is in the brackets after it:
+
+- *There is no Xwayland* (GNOME): install Xwayland and start AndroLinx again.
+- *The Wayland desktop cannot be reached*: AndroLinx runs as a service and
+  doesn't know about your desktop. Run
+  `systemctl --user import-environment WAYLAND_DISPLAY DISPLAY XAUTHORITY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE`
+  and then `systemctl --user restart androlinx`. The comment in
+  `contrib/androlinx.service` shows how to do this at every login.
+
+Until then, use "Send my clipboard" in the Clipboard tab of the panel.
+
+**There's no tray icon.** GNOME needs the AppIndicator extension. On Sway,
+Hyprland and similar, you need a bar with a tray, such as waybar.
+
+**The popup opens in the middle of the screen and takes the keyboard.** That
+happens on GNOME when Xwayland is missing. Install it and start AndroLinx
+again.
+
+Still stuck? [Open an issue](https://github.com/vitdevelop/androlinx/issues)
+and mention which desktop and phone you have. Take out names and phone numbers
+before you paste any output.
+
+## Command line
+
+Everything in the tray and the panel can be done from a terminal as well,
+which is handy for scripts and keyboard shortcuts.
 
 ```
-linux/androlinx      daemon and command line tool (Rust)
-linux/androlinx-ui   tray, popup for calls and pairing, phone panel (GTK 3 layer-shell)
-android/             app for phone and tablet (Kotlin), including the shell helper
-docs/PROTOCOL.md     wire protocol
-docs/screenshots/    pictures used in this document
-scripts/             helper start script, end-to-end test
-contrib/             desktop entry, systemd user unit
+Starting
+  androlinx-ui tray                  the tray icon (also starts the daemon and the helper)
+  androlinx-ui phone                 the phone panel (add contacts, messages, clipboard or
+                                     keypad to open it there)
+  androlinx helper [serial]          start the helper on a phone connected with adb
+  androlinx helper --restart         start it again
+  androlinx daemon                   only the background program, without the tray
+
+Devices
+  androlinx status                   your devices and calls (add --json for scripts)
+  androlinx watch                    print every change as a line of JSON
+  androlinx connect <address>        connect to a device by IP address
+  androlinx pair <device>            accept a pairing request (--reject to decline)
+  androlinx forget <device>          unpair
+
+Calls
+  androlinx dial <number>            call and talk here (--no-audio to talk on the phone)
+  androlinx answer | reject | hangup
+  androlinx hold | resume            with two calls, resume swaps them
+  androlinx merge                    join two calls
+  androlinx audio on|off             talk here / on the phone
+  androlinx mute on|off
+  androlinx volume <percent>         how loud the caller is (100 is unchanged)
+  androlinx dtmf <digits>            send key tones, for menus like "press 1"
+  androlinx popup hide|show          put the call popup away / bring it back
+  androlinx contacts [text]          the phone's contacts
+  androlinx log                      recent calls
+
+Text messages
+  androlinx sms                      your conversations
+  androlinx sms <number|name>        read one
+  androlinx sms <number> <text>      send a message
+
+Clipboard
+  androlinx clip <text>              copy text to all devices
+  androlinx history                  what was copied, newest first
+  androlinx history --use <n>        copy entry n again
+  androlinx history --clear          forget all of it
+
+Checking
+  androlinx sound-check              does the sound of calls work here? (--seconds <n>, default 3)
 ```
 
+Add `--help` to any `androlinx` command to see its options.
+
+If you don't want a tray icon, you can run the background program on its own
+with `androlinx daemon`, or as a systemd service. The packages bring the service
+along: `systemctl --user enable --now androlinx` starts it. Otherwise, use
+`contrib/androlinx.service`. The program takes these options:
+
+| Option | What it does |
+|---|---|
+| `--name <name>` | The name your other devices see. Normally the computer's name. |
+| `--port <port>` | The network port. Normally 47110. |
+| `--data-dir <dir>` | Where the pairings are kept. |
+| `--no-ui` | No popups for calls and pairing. |
+| `--no-clipboard` | Leave the clipboard alone. |
+| `--no-mdns` | Don't look for devices on the network. |
+
+A few settings are read from environment variables:
+
+| Variable | What it does |
+|---|---|
+| `ANDROLINX_AUDIO=pipewire` or `pulse` | Choose the sound system. Normally AndroLinx picks the one your desktop uses. |
+| `ANDROLINX_NO_EC=1` | Turn off echo and noise removal. |
+| `ANDROLINX_THEME=dark` or `light` | Choose how the windows look. Normally they follow your desktop. |
+| `ANDROLINX_SOCK=<path>` | Use another control socket, to run a second copy. |
+| `RUST_LOG=debug` | Write more to the log. |
+
+## For developers
+
+You're welcome to look around, change things and send a pull request. The
+Linux side is written in Rust and the app in Kotlin.
+
+```
+linux/androlinx      background program and command line tool (Rust)
+linux/androlinx-ui   tray icon, popup and phone panel (Rust, GTK 3)
+android/             the app for phone and tablet, and the helper (Kotlin)
+packaging/           install and uninstall scripts for the packages
+scripts/             building packages, releasing, testing
+contrib/             application menu entry, systemd service
+docs/PROTOCOL.md     how the devices talk to each other
+```
+
+### Building
+
+For Linux you need the stable [Rust toolchain](https://rustup.rs), plus the
+development packages of GTK 3 and gtk-layer-shell (`libgtk-3-dev` and
+`libgtk-layer-shell-dev` on Debian and Ubuntu).
+
+```sh
+cd linux
+cargo build --release
+install -Dm755 target/release/androlinx target/release/androlinx-ui -t ~/.local/bin
+install -Dm644 ../contrib/androlinx.desktop -t ~/.local/share/applications
+```
+
+For the app you need JDK 17 and the Android SDK (platform 35).
+
+```sh
+cd android
+./gradlew assembleRelease
+adb install app/build/outputs/apk/release/app-release.apk
+```
+
+An app you build yourself is signed with your own debug key. Android won't
+install it over one from the releases page, or the other way round. You'd have
+to uninstall the old one first, and pair again.
+
+`scripts/package.sh` builds both sides and puts the finished packages in
+`dist/`. The `.deb`, `.rpm` and Arch packages need
+[nfpm](https://nfpm.goreleaser.com) and are left out without it.
+`packaging/nfpm.yaml` says what goes into them.
 
 ### Testing
 
@@ -744,26 +880,61 @@ contrib/             desktop entry, systemd user unit
 scripts/e2e-emulator.sh emulator-5554 [emulator-5556]   # phone [tablet]
 ```
 
-The end-to-end script pairs a throwaway daemon with the emulators and checks
-clipboard in both directions, the helper, and the call flows (ring, answer,
-audio both ways, hand back, hang up, decline, dial, tablet as client). The
-simulated modem sometimes drops a call that is resumed right after a hold,
-so an occasional failure in the hold and merge steps is not a regression by
-itself.
+The last one runs the whole thing against an Android emulator. It pairs,
+copies text both ways, starts the helper, and goes through calls from ringing
+to hanging up.
 
-Emulator notes: use the `system-images;android-36;default;x86_64` image. The
-`android-37.0` default image crashes its own system server whenever an app goes
-to the background (`hasReadColorBufferDma` assertion in the emulator's
-graphics mapper), which interrupts tests at random. Incoming calls are
-simulated with `adb -s <serial> emu gsm call <number>`.
+`scripts/test-packages.sh` tries the packages in `dist/`. It installs each one on
+its own distribution in a Docker container, starts AndroLinx there and removes it
+again.
+
+Some tips for the emulator:
+
+- Use the `system-images;android-36;default;x86_64` emulator image. The
+  `android-37.0` one crashes at random, which breaks the tests.
+- To fake an incoming call, run `adb -s <serial> emu gsm call <number>`.
+- The emulator sometimes drops a call the moment you answer, hold or merge it,
+  even without AndroLinx. When that happens on answering, the test rings again
+  by itself. If a hold or merge step fails, restart the emulator and run the
+  test again before you go looking for a bug.
+- The emulator's calls have no real sound. The tests can tell that sound data
+  arrives, but not what it sounds like.
+
+### How call sound works
+
+The helper runs as Android's `shell` user, the same one `adb` uses. That user
+is allowed to use the system's call audio interception, which normal apps
+can't. The helper passes the sound to the app on the same phone, and the app
+sends it on to the computer or tablet. The two share a random secret, so no
+other app can use the helper.
+
+On Linux, the sound goes through PipeWire (`pw-cat`) or PulseAudio (`pacat`).
+Echo and background noise are removed with WebRTC's audio processing, which is
+loaded when a call starts and unloaded when it ends. With PipeWire this needs
+`pw-cli` and the `aec/libspa-aec-webrtc` plugin. With PulseAudio it's the
+`module-echo-cancel` module. If they're missing, calls still work, just
+without the clean-up.
+
+### Making a release
+
+```sh
+scripts/bump-version.sh 0.4.1
+git commit -am "Release 0.4.1"
+git tag -a v0.4.1 -m "AndroLinx 0.4.1"
+git push origin main v0.4.1
+```
+
+The first command sets the version everywhere it's needed. When the tag
+arrives, GitHub builds the packages, tries them on seven distributions, and
+publishes the release if that went well. It stops early if the tag and the
+version in the files don't match.
 
 ## License
 
 AndroLinx is free software under the [GNU General Public License](LICENSE),
-version 3 or (at your option) any later version. You may use, change and
-share it for any purpose. If you distribute it, changed or not, you have to
-pass on the complete source code under the same licence.
+version 3 or later. You can use it, change it and share it for any purpose. If
+you pass it on, changed or not, you have to include the source code under the
+same licence. Contributions are accepted under that licence too.
 
-Contributions are welcome and are accepted under the same licence.
-
-Third-party code keeps its own licences, listed in `NOTICE`.
+It also uses code from other projects, which keep their own licences. They're
+listed in [NOTICE](NOTICE).

@@ -50,6 +50,9 @@ object Proto {
     }
 }
 
+/** Repeats the number of a question in its answer, if the question had one. */
+fun JSONObject.withRef(ref: Long): JSONObject = apply { if (ref != 0L) put("ref", ref) }
+
 sealed class Frame {
     class Json(val obj: JSONObject) : Frame()
     class Audio(val pcm: ByteArray) : Frame()

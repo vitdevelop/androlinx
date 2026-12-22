@@ -145,7 +145,9 @@ class CallProvider(private val e: Engine) {
                 else -> {
                     number = ""
                     contact = null
-                    pendingDial = null
+                    // The end of a call can be told twice, the second time when
+                    // the next number is being dialed already.
+                    if (state != s) pendingDial = null
                     stopAudio = audioPeer != null
                 }
             }
@@ -250,15 +252,47 @@ class CallProvider(private val e: Engine) {
                 "answer" -> telecom.acceptRingingCall()
                 "reject", "hangup" -> @Suppress("DEPRECATION") telecom.endCall()
                 "dial" -> {
-                    val clean = num.filter { it.isDigit() || it in "+*#" }
+                    // "Info112", the name some messages come from, is no number:
+                    // without its letters it would be a call to 112.
+                    synchronized(this) { pendingDial = null }
+                    if (num.any { it.isLetter() }) return
+                    // An extension ("5550101,12") is not part of the number to call.
+                    val clean = num.substringBefore(',').substringBefore(';').filter { it.isDigit() || it in "+*#" }
                     if (clean.isEmpty()) return
                     synchronized(this) { pendingDial = clean }
+                    dropWithoutCall()
                     telecom.placeCall(Uri.fromParts("tel", clean, null), null)
                 }
             }
         } catch (ex: SecurityException) {
             Log.w(TAG, "call action $action needs a permission: $ex")
+            synchronized(this) { pendingDial = null }
         }
+    }
+
+    /** Counts dialed numbers; a newer one cancels an older wait. */
+    private var dialTurn = 0
+
+    /**
+     * A number that was dialed, and a wish for the sound of that call, are
+     * forgotten when no call comes of it: they must not end up with the next
+     * call. Not at once, since Android may ask first which SIM to use.
+     */
+    private fun dropWithoutCall() {
+        val turn = synchronized(this) { ++dialTurn }
+        e.main.postDelayed({
+            val over = synchronized(this) {
+                (dialTurn == turn && pendingDial != null && state == TelephonyManager.CALL_STATE_IDLE).also { if (it) pendingDial = null }
+            }
+            if (over) audioPeer?.let { noCallFor(it) }
+        }, DIAL_WAIT_MS)
+    }
+
+    /** Tells a device that wants the sound of a call that there is none. */
+    private fun noCallFor(peer: String) {
+        if (audioPeer == peer) endAudio(NO_CALL) else e.send(peer, msg("audio_state", "on" to false, "reason" to NO_CALL))
+        e.conn(peer)?.let { sendCallsTo(it) }
+        e.changed()
     }
 
     // ---- call audio ------------------------------------------------------
@@ -292,6 +326,11 @@ class CallProvider(private val e: Engine) {
                 e.changed()
             }
             return
+        }
+        if (synchronized(this) { state == TelephonyManager.CALL_STATE_IDLE && pendingDial == null }) {
+            // The number could not be dialed, or the call is over by now. The
+            // sound of the next call is not meant.
+            return noCallFor(peer)
         }
         val previous = synchronized(this) {
             val p = audioPeer
@@ -405,5 +444,9 @@ class CallProvider(private val e: Engine) {
     companion object {
         /** How long the call audio waits for a device that lost its connection. */
         const val AUDIO_GRACE_MS = 20_000L
+
+        /** How long a dialed number waits for its call: Android may ask which SIM to use. */
+        private const val DIAL_WAIT_MS = 60_000L
+        private const val NO_CALL = "no call was started"
     }
 }
