@@ -50,7 +50,9 @@ struct Tray {
     ringing: bool,
     /// The call in progress, for the tooltip: "Call with Alice since 14:05 · talking here".
     call_text: Option<String>,
-    /// The popup of a call in progress was put away ("Hide").
+    /// A call in progress that the popup shows, or would without "Hide".
+    call_here: bool,
+    /// That one was put away ("Hide").
     call_hidden: bool,
     /// Recently copied texts: id and the beginning of each.
     clips: Vec<(u64, String)>,
@@ -58,6 +60,8 @@ struct Tray {
     daemon: Arc<Mutex<Option<Child>>>,
     /// Process id of the phone panel opened from here, while it is open.
     panel: Arc<Mutex<Option<u32>>>,
+    /// A phone panel is open, whoever opened it.
+    panel_open: bool,
 }
 
 impl Tray {
@@ -86,6 +90,13 @@ impl Tray {
         }
     }
 
+    /// One that was opened elsewhere is closed by asking for it again.
+    fn toggle_panel(&self) {
+        if !self.close_panel() {
+            self.open_panel();
+        }
+    }
+
     fn apply(&mut self, st: &Value) {
         let empty = Vec::new();
         self.connected = true;
@@ -105,7 +116,10 @@ impl Tray {
             .collect();
         self.calls = calls.len();
         self.ringing = calls.iter().any(|c| c["state"] == "ringing");
-        self.call_hidden = calls.iter().any(|c| c["hidden"] == true && c["state"] != "ringing");
+        let mut here = calls.iter().filter(|c| c["mine"] == true && c["state"] != "ringing").peekable();
+        self.call_here = here.peek().is_some();
+        self.call_hidden = here.any(|c| c["hidden"] == true);
+        self.panel_open = st["panel"] == true;
         let current = calls.iter().find(|c| c["state"] == "active").or_else(|| calls.iter().find(|c| c["state"] != "ringing"));
         self.call_text = current.map(|c| {
             let who = [&c["name"], &c["number"]].iter().filter_map(|v| v.as_str()).find(|s| !s.is_empty()).unwrap_or("unknown number").to_string();
@@ -127,6 +141,29 @@ impl Tray {
             let _ = d.wait();
         }
         std::process::exit(0);
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Click {
+    /// Bring the call's popup back.
+    Show,
+    /// Put the call's popup away.
+    Hide,
+    /// Put the call away together with the panel that shows it.
+    HideAll,
+    /// Open or close the phone panel.
+    Panel,
+}
+
+/// What a click on the icon does. `call`: there is a call in progress that the
+/// popup shows, or would if it were not `hidden`; `panel`: the panel is open.
+fn click(call: bool, hidden: bool, panel: bool) -> Click {
+    match (call, hidden, panel) {
+        (false, ..) => Click::Panel,
+        (true, _, true) => Click::HideAll,
+        (true, true, false) => Click::Show,
+        (true, false, false) => Click::Hide,
     }
 }
 
@@ -176,10 +213,10 @@ impl ksni::Tray for Tray {
         let description = if !self.connected {
             "Daemon is not running".to_string()
         } else if let Some(call) = &self.call_text {
-            if self.call_hidden {
-                format!("{call}\nClick to show the call")
-            } else {
-                call.clone()
+            match (self.call_here, self.call_hidden) {
+                (_, true) => format!("{call}\nClick to show the call"),
+                (true, _) => format!("{call}\nClick to hide the call"),
+                _ => call.clone(),
             }
         } else if self.calls > 0 {
             "Incoming call".to_string()
@@ -196,13 +233,21 @@ impl ksni::Tray for Tray {
         true
     }
 
-    /// Left click: brings back the popup of a call that was put away;
-    /// otherwise opens the phone panel, or closes it when it is open.
+    /// Left click: opens the phone panel, or closes it when it is open. During
+    /// a call it puts the call away, or brings it back: the panel would take
+    /// the place of the call's popup (the menu still opens it).
     fn activate(&mut self, _x: i32, _y: i32) {
-        if self.call_hidden {
-            crate::send(json!({"cmd": "popup_show"}));
-        } else if !self.close_panel() {
-            self.open_panel();
+        let panel = self.panel_open || self.panel.lock().unwrap().is_some();
+        match click(self.call_here, self.call_hidden, panel) {
+            Click::Show => crate::send(json!({"cmd": "popup_show"})),
+            Click::Hide => crate::send(json!({"cmd": "popup_hide"})),
+            Click::HideAll => {
+                crate::send(json!({"cmd": "popup_hide"}));
+                // Before the panel is gone, or the popup would come up for a moment.
+                crate::finish_sending();
+                self.toggle_panel();
+            }
+            Click::Panel => self.toggle_panel(),
         }
     }
 
@@ -376,8 +421,35 @@ pub fn run() -> ! {
             t.calls = 0;
             t.ringing = false;
             t.call_text = None;
+            t.call_here = false;
             t.call_hidden = false;
+            t.panel_open = false;
         });
         thread::sleep(Duration::from_secs(3));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_click_never_swaps_a_call_for_the_panel() {
+        let mut t = Tray::default();
+        let call = |hidden: bool, mine: bool| json!({"calls": [{"state": "dialing", "mine": mine, "hidden": hidden}]});
+        t.apply(&call(false, true));
+        assert_eq!(click(t.call_here, t.call_hidden, t.panel_open), Click::Hide);
+        t.apply(&call(true, true));
+        assert_eq!(click(t.call_here, t.call_hidden, t.panel_open), Click::Show);
+        // The call was dialed in the panel: both go, and the next click shows the call.
+        let mut st = call(false, true);
+        st["panel"] = json!(true);
+        t.apply(&st);
+        assert_eq!(click(t.call_here, t.call_hidden, t.panel_open), Click::HideAll);
+        // The popup does not show a call that is handled on the phone.
+        t.apply(&call(true, false));
+        assert_eq!(click(t.call_here, t.call_hidden, t.panel_open), Click::Panel);
+        t.apply(&json!({}));
+        assert_eq!(click(t.call_here, t.call_hidden, t.panel_open), Click::Panel);
     }
 }

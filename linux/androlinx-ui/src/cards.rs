@@ -3,7 +3,6 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::HashSet,
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -37,10 +36,10 @@ pub struct Cards {
     /// In the phone panel: shows every call, also those taken on the phone,
     /// and no messages (they have their own page).
     panel: bool,
+    /// The card of a call has "Make this small" and "Hide".
+    can_put_away: bool,
     /// Refreshes the running times, once a second.
     ticks: RefCell<Vec<Box<dyn Fn()>>>,
-    /// The call card is folded to a small strip.
-    small: Cell<bool>,
     /// The call whose keypad is open, with the tones sent so far. It belongs
     /// to that call only: the next one must not show what was typed in it.
     pad: RefCell<Option<Pad>>,
@@ -53,7 +52,6 @@ pub struct Cards {
     layout: RefCell<Value>,
     /// The number whose reply field is on the screen.
     field_of: RefCell<Option<String>>,
-    seen: RefCell<HashSet<String>>,
     last: RefCell<Value>,
     /// Opens a conversation in the panel.
     open: Open,
@@ -218,21 +216,21 @@ impl<'a> Call<'a> {
 }
 
 impl Cards {
-    /// `open`: shows the messages with an address in the panel, on the phone
-    /// with this id if it is not empty.
-    pub fn new(panel: bool, open: impl Fn(&str, &str) + 'static) -> Rc<Self> {
+    /// `can_put_away`: a call can be folded or put away from here; a panel
+    /// closes then. `open`: shows the messages with an address in the panel, on
+    /// the phone with this id if it is not empty.
+    pub fn new(panel: bool, can_put_away: bool, open: impl Fn(&str, &str) + 'static) -> Rc<Self> {
         let cards = Rc::new(Self {
             list: vbox(10),
             panel,
+            can_put_away,
             ticks: RefCell::new(Vec::new()),
-            small: Cell::new(false),
             pad: RefCell::new(None),
             replies: Rc::default(),
             opened: Cell::new(None),
             typing: RefCell::new(None),
             layout: RefCell::new(Value::Null),
             field_of: RefCell::new(None),
-            seen: RefCell::new(HashSet::new()),
             last: RefCell::new(Value::Null),
             open: Box::new(open),
             changed: RefCell::new(None),
@@ -317,13 +315,8 @@ impl Cards {
     pub fn update(self: &Rc<Self>, st: Value) {
         // Only what the cards show: a state that changes something else must
         // not take away the button that is being pressed.
-        let part = |s: &Value| json!([s["pairing"], s["messages"], s["outbox"], s["calls"], s["audio"]["peer"], s["audio"]["on"], s["audio"]["muted"], s["audio"]["reason"], s["audio"]["listen_only"], s["audio"]["waiting_until"].is_u64()]);
+        let part = |s: &Value| json!([s["pairing"], s["messages"], s["outbox"], s["calls"], s["popup_small"], s["audio"]["peer"], s["audio"]["on"], s["audio"]["muted"], s["audio"]["reason"], s["audio"]["listen_only"], s["audio"]["waiting_until"].is_u64()]);
         let same = part(&self.last.borrow()) == part(&st) && !self.last.borrow().is_null();
-        let calls: HashSet<String> = array(&st, "calls").iter().map(|c| format!("{}/{}", c["peer"], c["id"])).collect();
-        // A new call shows its whole card.
-        if calls.iter().any(|c| !self.seen.borrow().contains(c)) {
-            self.small.set(false);
-        }
         // A keypad stays while its call can take tones.
         let audio = &st["audio"];
         let takes = |key: &str| array(&st, "calls").iter().map(Call::new).any(|c| c.key() == key && c.takes_tones(audio));
@@ -336,7 +329,6 @@ impl Cards {
             *self.typing.borrow_mut() = None;
         }
         let same = same && !elsewhere;
-        *self.seen.borrow_mut() = calls;
         *self.last.borrow_mut() = st;
         if !same {
             self.draw();
@@ -381,12 +373,16 @@ impl Cards {
             put(self.ringing(c));
         }
         let cards = grouped(&shown);
-        if self.small.get() && !self.panel && !cards.is_empty() {
+        let small = st["popup_small"] == true && !self.panel;
+        if small && !cards.is_empty() {
             let others = cards.iter().map(|c| 1 + c.1.len()).sum::<usize>() - 1;
             put(self.strip(cards[0].0, others, &st));
         } else {
+            // The panel also shows calls taken on the phone, which the popup
+            // would not: there is nothing to fold or bring back.
+            let first = cards.iter().position(|(c, _)| c.c["mine"] == true).filter(|_| self.can_put_away);
             for (i, (c, held)) in cards.iter().enumerate() {
-                put(self.call(c, held, &st, i == 0));
+                put(self.call(c, held, &st, first == Some(i)));
             }
         }
 
@@ -404,7 +400,7 @@ impl Cards {
         let texts: Vec<&Value> = array(&st, "messages").iter().filter(|_| !self.panel).map(|m| &m["id"]).collect();
         let pairing: Vec<&Value> = array(&st, "pairing").iter().filter(|p| p["accepted"] != true).map(|p| &p["id"]).collect();
         let calls: Vec<_> = shown.iter().map(|c| (c.key(), c.state())).collect();
-        let layout = json!([pairing, calls, self.small.get(), audio["peer"], audio["on"], texts]);
+        let layout = json!([pairing, calls, small, audio["peer"], audio["on"], texts]);
         if self.layout.replace(layout.clone()) != layout {
             moved();
         }
@@ -498,16 +494,28 @@ impl Cards {
         Self::card(&[head.upcast(), Self::choice(&button("Decline", "big refuse", plain("reject")), &yes)])
     }
 
-    /// Puts the popup away until the call ends; the tray icon brings it back.
-    fn hide_button(class: &str) -> gtk::Button {
-        let b = button("Hide", class, || send(json!({"cmd": "popup_hide"})));
+    /// Folds the call or puts it away. The panel closes then: folded, the call
+    /// goes on in the popup.
+    fn put_away(&self, cmd: Value) -> impl Fn() + 'static {
+        let panel = self.panel;
+        move || {
+            send(cmd.clone());
+            if panel {
+                gtk::main_quit();
+            }
+        }
+    }
+
+    /// Puts the call away until it ends; the tray icon brings it back.
+    fn hide_button(&self, class: &str) -> gtk::Button {
+        let b = button("Hide", class, self.put_away(json!({"cmd": "popup_hide"})));
         b.set_tooltip_text(Some("Hide until the call ends. The tray icon brings it back."));
         b.set_valign(gtk::Align::Center);
         b
     }
 
-    /// `first`: this card has the ways to put the popup away.
-    fn call(self: &Rc<Self>, c: &Call, held: &[&Call], st: &Value, first: bool) -> gtk::Widget {
+    /// `ways`: this card has the ways to put the call away.
+    fn call(self: &Rc<Self>, c: &Call, held: &[&Call], st: &Value, ways: bool) -> gtk::Widget {
         let audio = &st["audio"];
         let mine = audio["peer"] == c.c["peer"];
         let on = mine && audio["on"] == true;
@@ -519,13 +527,9 @@ impl Cards {
         // The name, and the ways to put the card away.
         let head = hbox(2);
         head.add(&line(&if c.c["conference"] == true { "Conference call".to_string() } else { who(c.c) }, "who"));
-        if !self.panel && first {
-            let me = self.clone();
-            head.add(&icon_button("small", "Make this small", "round", move || {
-                me.small.set(true);
-                me.redraw_later();
-            }));
-            head.add(&Self::hide_button("quiet"));
+        if ways {
+            head.add(&icon_button("small", "Make this small", "round", self.put_away(json!({"cmd": "popup_small", "on": true}))));
+            head.add(&self.hide_button("quiet"));
         }
 
         if let Some(until) = waiting {
@@ -676,7 +680,7 @@ impl Cards {
     }
 
     /// The folded call: name, time, and the two things that cannot wait.
-    fn strip(self: &Rc<Self>, c: &Call, held: usize, st: &Value) -> gtk::Widget {
+    fn strip(&self, c: &Call, held: usize, st: &Value) -> gtk::Widget {
         let audio = &st["audio"];
         let on = audio["peer"] == c.c["peer"] && audio["on"] == true;
         let row = hbox(4);
@@ -702,13 +706,10 @@ impl Cards {
         time.set_ellipsize(gtk::pango::EllipsizeMode::None);
         inner.add(&time);
         open.add(&inner);
-        let me = self.clone();
         open.connect_clicked(move |_| {
-            if !is_meant() {
-                return;
+            if is_meant() {
+                send(json!({"cmd": "popup_small", "on": false}));
             }
-            me.small.set(false);
-            me.redraw_later();
         });
         // The mouse is still where "Make this small" was, on the right: what
         // is under it now must not be the button that ends the call.
@@ -723,7 +724,7 @@ impl Cards {
             }));
         }
         row.add(&open);
-        row.add(&Self::hide_button("quiet pillbtn"));
+        row.add(&self.hide_button("quiet pillbtn"));
         row.upcast()
     }
 

@@ -109,8 +109,8 @@ fn once(done: impl FnOnce(Value) + 'static) -> glib::Sender<Value> {
     tx
 }
 
-/// Waits until the commands are sent: the process is about to end.
-fn finish_sending() {
+/// Waits until the commands are sent, for example before the process ends.
+pub(crate) fn finish_sending() {
     let (tx, rx) = std::sync::mpsc::channel();
     if orders().send(Order::Done(tx)).is_ok() {
         let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
@@ -283,7 +283,9 @@ fn main() {
 
     // From the popup, a conversation opens in the panel; the popup then makes
     // way for it (see "panel" below).
-    let cards = cards::Cards::new(panel_mode, |address: &str, peer: &str| {
+    // Without layers the popup is there beside the panel, with its own ways to
+    // put the call away.
+    let cards = cards::Cards::new(panel_mode, !panel_mode || layered, |address: &str, peer: &str| {
         if let Ok(me) = std::env::current_exe() {
             let mut c = std::process::Command::new(me);
             if through_x11() {

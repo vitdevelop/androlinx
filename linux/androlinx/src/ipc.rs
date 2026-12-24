@@ -44,6 +44,7 @@ async fn client(stream: UnixStream, hub: mpsc::Sender<Ev>) {
     let mut lines = TokioBufReader::new(r).lines();
     let (sub_tx, mut sub_rx) = mpsc::unbounded_channel::<String>();
     let mut sub_tx = Some(sub_tx);
+    let mut panel = false;
     loop {
         let out = tokio::select! {
             line = lines.next_line() => {
@@ -54,7 +55,8 @@ async fn client(stream: UnixStream, hub: mpsc::Sender<Ev>) {
                 };
                 if cmd["cmd"] == "subscribe" {
                     if let Some(tx) = sub_tx.take() {
-                        if hub.send(Ev::Subscribe { tx, ui: cmd["ui"] == true, panel: cmd["panel"] == true }).await.is_err() {
+                        panel = cmd["panel"] == true;
+                        if hub.send(Ev::Subscribe { tx, ui: cmd["ui"] == true, panel }).await.is_err() {
                             break;
                         }
                     }
@@ -74,6 +76,11 @@ async fn client(stream: UnixStream, hub: mpsc::Sender<Ev>) {
         if w.write_all(out.as_bytes()).await.is_err() || w.write_all(b"\n").await.is_err() {
             break;
         }
+    }
+    // First the channel: by that the daemon tells which windows are gone.
+    drop(sub_rx);
+    if panel {
+        let _ = hub.send(Ev::PanelClosed).await;
     }
 }
 

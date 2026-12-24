@@ -311,8 +311,9 @@ the app, tap "Send clipboard", or share the text to "Send to my devices".
 ### The tray icon
 
 Click the tray icon to open the phone panel, and click it again to close it.
-Right click for the menu, which has your devices, the clipboard history and
-"Restart phone helper".
+While you're in a call on this computer, a click hides the call instead, and
+the next click brings it back. Right click for the menu, which has the phone
+panel, your devices, the clipboard history and "Restart phone helper".
 
 The icon's colour tells you what's going on:
 
@@ -386,15 +387,19 @@ The popup ignores clicks for a moment after it appears or changes. That way you
 don't pick up a call by accident when it opens right where you were about to
 click.
 
-**If the popup is in your way,** click **Hide**. The call carries on, and the
-tray icon turns amber. Click the icon to bring the popup back.
+**If the call is in your way,** click **Hide**, or click the tray icon. The call
+carries on, and the tray icon stays amber. Click the icon to bring the call
+back.
 
-You can also click the small arrow next to Hide. That folds the popup into a
+You can also click the small arrow next to Hide. That folds the call into a
 narrow strip, so you can still see the time and hang up:
 
 <p>
   <img src="docs/screenshots/linux-call-small.png" width="300" alt="Linux: the call folded into a small strip">
 </p>
+
+Both buttons are there too when you call someone from the phone panel. The panel
+closes when you use them.
 
 You can walk around during a call. If the phone moves from one Wi-Fi access
 point to another, the sound comes back within a few seconds, and the popup

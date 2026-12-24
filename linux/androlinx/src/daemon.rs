@@ -39,6 +39,8 @@ pub enum Ev {
     Ipc { cmd: Value, reply: oneshot::Sender<Value> },
     /// `ui` marks a subscriber that shows calls and pairing requests itself.
     Subscribe { tx: mpsc::UnboundedSender<String>, ui: bool, panel: bool },
+    /// A phone panel that had subscribed is gone.
+    PanelClosed,
     Discovered { id: String, name: String, addr: String },
     Mic(Vec<u8>),
     ShouldDial { addr: String, reply: oneshot::Sender<Dial> },
@@ -161,6 +163,9 @@ pub struct Hub {
     /// while it rang ("Ignore"), which only covers the ringing; `false`: put
     /// away during the call ("Hide"), until it ends or the tray brings it back.
     hidden: HashMap<String, bool>,
+    /// The popup is folded to a small strip, until a new call. Kept here since
+    /// it is also folded from the panel, which then makes way for it.
+    small: bool,
     /// Calls seen at the last update, by "peer/id": a call not among them is new.
     seen_calls: HashSet<String>,
     muted: bool,
@@ -234,6 +239,7 @@ impl Hub {
             audio_lost: None,
             ticks: 0,
             hidden: HashMap::new(),
+            small: false,
             seen_calls: HashSet::new(),
             muted: false,
             engaged: HashSet::new(),
@@ -344,6 +350,12 @@ impl Hub {
                 self.subs.push(tx);
                 panel
             }
+            // The popup may come back, at once: a call must not be without its
+            // controls until the next tick.
+            Ev::PanelClosed => {
+                self.panel_subs.retain(|s| !s.is_closed());
+                true
+            }
             Ev::Discovered { id, name, addr } => {
                 if let Some(p) = self.store.trusted.get_mut(&id) {
                     if p.addr.as_deref() != Some(&addr) {
@@ -417,20 +429,11 @@ impl Hub {
                         changed = true;
                     }
                 }
-                if let Some(ui) = &mut self.ui {
-                    if !matches!(ui.try_wait(), Ok(None)) {
-                        self.ui = None;
-                    }
-                }
                 // A phone that never answers must not leave a client waiting.
                 for (waiter, next) in self.questions.late() {
                     changed |= self.deliver(waiter, json!({"ok": false, "unsure": true, "error": "the phone did not answer"}));
                     self.send_next(next);
                 }
-                // The panel was closed: the popup may come back.
-                let panels = self.panel_subs.len();
-                self.panel_subs.retain(|s| !s.is_closed());
-                changed |= self.panel_subs.len() != panels;
                 // The window that was showing a call may have been closed.
                 self.maybe_spawn_ui();
                 changed
@@ -801,6 +804,12 @@ impl Hub {
             }
             "popup_show" => {
                 self.hidden.clear();
+                ok(true)
+            }
+            "popup_small" => {
+                self.small = cmd.get("on").and_then(Value::as_bool).unwrap_or(true);
+                // Folded from the panel, a call that was put away is wanted again.
+                self.hidden.retain(|_, while_ringing| *while_ringing);
                 ok(true)
             }
             "connect" => {
@@ -1188,6 +1197,7 @@ impl Hub {
             "clipboard_sync": self.clip.is_some(),
             "clipboard_problem": self.clip_problem,
             "panel": self.panel_subs.iter().any(|s| !s.is_closed()),
+            "popup_small": self.small,
             "peers": peers, "pairing": pairing, "discovered": discovered, "calls": calls, "audio": audio,
             "clips": clips,
             "messages": self.inbox,
@@ -1200,8 +1210,10 @@ impl Hub {
     fn publish(&mut self) {
         let now: HashSet<String> = self.calls.iter().flat_map(|(peer, (list, _, _))| list.iter().map(move |c| format!("{peer}/{}", c.id))).collect();
         // A new call (ringing, or dialed) brings back a popup put away with
-        // "Hide", with every call on it; calls that ended need no memory of it.
+        // "Hide", with every call on it, and unfolds it; calls that ended need
+        // no memory of it.
         if now.iter().any(|k| !self.seen_calls.contains(k)) {
+            self.small = false;
             self.hidden.retain(|_, while_ringing| *while_ringing);
         }
         self.hidden.retain(|key, _| now.contains(key));
@@ -1221,6 +1233,9 @@ impl Hub {
     /// is already showing it.
     fn maybe_spawn_ui(&mut self) {
         self.ui_subs.retain(|s| !s.is_closed());
+        if self.ui.as_mut().is_some_and(|ui| !matches!(ui.try_wait(), Ok(None))) {
+            self.ui = None;
+        }
         if self.needs_ui && self.opts.ui && self.ui.is_none() && self.ui_subs.is_empty() {
             self.ui = spawn_ui();
         }
